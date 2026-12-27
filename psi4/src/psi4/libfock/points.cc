@@ -39,6 +39,7 @@
 #include "gau2grid/gau2grid.h"
 #include <libint2/config.h>
 
+#include <algorithm>
 #include <cmath>
 
 namespace psi {
@@ -691,6 +692,21 @@ void BasisFunctions::allocate() {
 
     if (deriv_ >= 3) throw PSIEXCEPTION("BasisFunctions: Only up to Hessians are currently supported");
 }
+/// Transposes in, (nfunctions x npoints), to out, (npoints x out_cols), in cache-friendly tiles
+static void transpose_collocation(size_t nfunctions, size_t npoints, const double* in, double* out, size_t out_cols) {
+    constexpr size_t tile = 8;
+    for (size_t P0 = 0; P0 < npoints; P0 += tile) {
+        const size_t P1 = std::min(P0 + tile, npoints);
+        for (size_t m0 = 0; m0 < nfunctions; m0 += tile) {
+            const size_t m1 = std::min(m0 + tile, nfunctions);
+            for (size_t P = P0; P < P1; P++) {
+                for (size_t m = m0; m < m1; m++) {
+                    out[P * out_cols + m] = in[m * npoints + P];
+                }
+            }
+        }
+    }
+}
 void BasisFunctions::compute_functions(std::shared_ptr<BlockOPoints> block) {
     // Pull out data
     int npoints = block->npoints();
@@ -799,21 +815,22 @@ void BasisFunctions::compute_functions(std::shared_ptr<BlockOPoints> block) {
         }
     }
 
-    // GG spits it out tranpose of what we need
-    int nso = max_functions_;
-    gg_fast_transpose(nso, npoints, tmpp, valuesp);
+    // GG spits it out transpose of what we need. Only transpose the functions of this block, as max_functions_ is
+    // often much larger.
+    const size_t nso = max_functions_;
+    transpose_collocation(nvals, npoints, tmpp, valuesp, nso);
     if (deriv_ >= 1) {
-        gg_fast_transpose(nso, npoints, tmp_xp, values_xp);
-        gg_fast_transpose(nso, npoints, tmp_yp, values_yp);
-        gg_fast_transpose(nso, npoints, tmp_zp, values_zp);
+        transpose_collocation(nvals, npoints, tmp_xp, values_xp, nso);
+        transpose_collocation(nvals, npoints, tmp_yp, values_yp, nso);
+        transpose_collocation(nvals, npoints, tmp_zp, values_zp, nso);
     }
     if (deriv_ >= 2) {
-        gg_fast_transpose(nso, npoints, tmp_xxp, values_xxp);
-        gg_fast_transpose(nso, npoints, tmp_xyp, values_xyp);
-        gg_fast_transpose(nso, npoints, tmp_xzp, values_xzp);
-        gg_fast_transpose(nso, npoints, tmp_yyp, values_yyp);
-        gg_fast_transpose(nso, npoints, tmp_yzp, values_yzp);
-        gg_fast_transpose(nso, npoints, tmp_zzp, values_zzp);
+        transpose_collocation(nvals, npoints, tmp_xxp, values_xxp, nso);
+        transpose_collocation(nvals, npoints, tmp_xyp, values_xyp, nso);
+        transpose_collocation(nvals, npoints, tmp_xzp, values_xzp, nso);
+        transpose_collocation(nvals, npoints, tmp_yyp, values_yyp, nso);
+        transpose_collocation(nvals, npoints, tmp_yzp, values_yzp, nso);
+        transpose_collocation(nvals, npoints, tmp_zzp, values_zzp, nso);
     }
 }
 void BasisFunctions::print(std::string out, int print) const {

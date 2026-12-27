@@ -460,51 +460,53 @@ std::vector<SharedMatrix> UHF::onel_Hx(std::vector<SharedMatrix> x_vec) {
         Cbvir_so = Cb_subset("SO", "VIR");
     }
 
-    // Compute Fij x_ia - Fab x_ia
-    SharedMatrix Fa, Fb, Cao, Cbo, Cav, Cbv;
+    // The occupied-occupied and virtual-virtual Fock blocks are the same for every vector
+    SharedMatrix Faoo_ao, Favv_ao, Fboo_ao, Fbvv_ao;
+    SharedMatrix Faoo_so, Favv_so, Fboo_so, Fbvv_so;
+    if (needs_ao) {
+        Faoo_ao = linalg::triplet(Caocc_ao, Fa_ao, Caocc_ao, true, false, false);
+        Favv_ao = linalg::triplet(Cavir_ao, Fa_ao, Cavir_ao, true, false, false);
+        Fboo_ao = linalg::triplet(Cbocc_ao, Fb_ao, Cbocc_ao, true, false, false);
+        Fbvv_ao = linalg::triplet(Cbvir_ao, Fb_ao, Cbvir_ao, true, false, false);
+    }
+    if (needs_so) {
+        Faoo_so = linalg::triplet(Caocc_so, Fa_, Caocc_so, true, false, false);
+        Favv_so = linalg::triplet(Cavir_so, Fa_, Cavir_so, true, false, false);
+        Fboo_so = linalg::triplet(Cbocc_so, Fb_, Cbocc_so, true, false, false);
+        Fbvv_so = linalg::triplet(Cbvir_so, Fb_, Cbvir_so, true, false, false);
+    }
+
+    // Compute Fij x_ja - x_ib Fba
+    SharedMatrix Faoo, Favv, Fboo, Fbvv;
     std::vector<SharedMatrix> ret;
     for (size_t i = 0; i < x_vec.size() / 2; i++) {
         if (c1_input_[i]) {
             if ((x_vec[2 * i]->rowspi() != Caocc_ao->colspi()) || (x_vec[2 * i]->colspi() != Cavir_ao->colspi())) {
                 throw PSIEXCEPTION("SCF::onel_Hx incoming rotation matrices must have shape (occ x vir).");
             }
-            Fa = Fa_ao;
-            Fb = Fb_ao;
-
-            Cao = Caocc_ao;
-            Cbo = Cbocc_ao;
-            Cav = Cavir_ao;
-            Cbv = Cbvir_ao;
+            Faoo = Faoo_ao;
+            Favv = Favv_ao;
+            Fboo = Fboo_ao;
+            Fbvv = Fbvv_ao;
 
         } else {
             if ((x_vec[2 * i + 1]->rowspi() != Cbocc_so->colspi()) ||
                 (x_vec[2 * i + 1]->colspi() != Cbvir_so->colspi())) {
                 throw PSIEXCEPTION("SCF::onel_Hx incoming rotation matrices must have shape (occ x vir).");
             }
-            Fa = Fa_;
-            Fb = Fb_;
-
-            Cao = Caocc_so;
-            Cbo = Cbocc_so;
-            Cav = Cavir_so;
-            Cbv = Cbvir_so;
+            Faoo = Faoo_so;
+            Favv = Favv_so;
+            Fboo = Fboo_so;
+            Fbvv = Fbvv_so;
         }
         // Alpha
-        SharedMatrix tmp1 = linalg::triplet(Cao, Fa, Cao, true, false, false);
-        SharedMatrix result = linalg::doublet(tmp1, x_vec[2 * i], false, false);
-
-        SharedMatrix tmp2 = linalg::triplet(x_vec[2 * i], Cav, Fa, false, true, false);
-        result->gemm(false, false, -1.0, tmp2, Cav, 1.0);
-
+        auto result = linalg::doublet(Faoo, x_vec[2 * i], false, false);
+        result->gemm(false, false, -1.0, x_vec[2 * i], Favv, 1.0);
         ret.push_back(result);
 
         // Beta
-        tmp1 = linalg::triplet(Cbo, Fb, Cbo, true, false, false);
-        result = linalg::doublet(tmp1, x_vec[2 * i + 1], false, false);
-
-        tmp2 = linalg::triplet(x_vec[2 * i + 1], Cbv, Fb, false, true, false);
-        result->gemm(false, false, -1.0, tmp2, Cbv, 1.0);
-
+        result = linalg::doublet(Fboo, x_vec[2 * i + 1], false, false);
+        result->gemm(false, false, -1.0, x_vec[2 * i + 1], Fbvv, 1.0);
         ret.push_back(result);
     }
 

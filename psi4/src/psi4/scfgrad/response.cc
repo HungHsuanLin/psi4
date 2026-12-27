@@ -28,6 +28,7 @@
 
 #include "scf_grad.h"
 #include "jk_grad.h"
+#include "df_deriv.h"
 
 #include "psi4/libqt/qt.h"
 #include "psi4/libpsio/psio.hpp"
@@ -80,6 +81,82 @@ using namespace psi;
 
 namespace psi {
 namespace scfgrad {
+
+/**
+ * Derivatives of the potential integrals with one index transformed to the occupied space,
+ * V^x[m][i] = (m|V|n)^x C[n][i], for all perturbations at once.
+ * Each shell pair of integrals carries the derivatives with respect to all of the nuclei.
+ * @return 3 * natom consecutive blocks of nso x nocc elements
+ */
+static std::vector<double> half_transformed_potential_deriv(const BasisSet& basis, IntegralFactory& integral, double* Cocc,
+                                                            size_t nocc) {
+    const size_t nso = basis.nbf();
+    const size_t natom = basis.molecule()->natom();
+    const size_t maxfunc = basis.max_function_per_shell();
+    std::vector<double> V(3 * natom * nso * nocc, 0.0);
+    if (nocc == 0) return V;
+
+    const int nthreads = Process::environment.get_n_threads();
+    std::vector<std::shared_ptr<OneBodyAOInt>> Vints;
+    for (int t = 0; t < nthreads; ++t) Vints.push_back(std::shared_ptr<OneBodyAOInt>(integral.ao_potential(1)));
+    const auto& shell_pairs = Vints[0]->shellpairs();
+    // Protect the rows of V belonging to each shell
+    std::vector<std::mutex> mutexes(basis.nshell());
+
+#pragma omp parallel num_threads(nthreads)
+    {
+        int thread = 0;
+#ifdef _OPENMP
+        thread = omp_get_thread_num();
+#endif
+        std::vector<double> temp(3 * natom * maxfunc * nocc);
+        std::vector<double> block(3 * natom * maxfunc * maxfunc);
+
+#pragma omp for schedule(dynamic)
+        for (size_t pair = 0; pair < shell_pairs.size(); ++pair) {
+            const int P = shell_pairs[pair].first;
+            const int Q = shell_pairs[pair].second;
+            const auto& shellP = basis.shell(P);
+            const auto& shellQ = basis.shell(Q);
+            const size_t nP = shellP.nfunction(), oP = shellP.function_index();
+            const size_t nQ = shellQ.nfunction(), oQ = shellQ.function_index();
+            const size_t nPQ = nP * nQ;
+
+            Vints[thread]->compute_shell_deriv1(P, Q);
+            // buffer ordering is [Px, Py, Pz, Qx, Qy, Qz, A1x, A1y, A1z, A2x, ... ANy, ANz] where
+            // the Px is the x derivative of shell P and A1x is the derivative w.r.t. the position
+            // of the nuclear charge located on atom1.  There are therefore 6 + 3*natoms buffers.
+            const auto& buffers = Vints[thread]->buffers();
+            for (size_t x = 0; x < 3 * natom; ++x) std::copy_n(buffers[6 + x], nPQ, block.data() + x * nPQ);
+            for (size_t xyz = 0; xyz < 3; ++xyz) {
+                C_DAXPY(nPQ, 1.0, const_cast<double*>(buffers[xyz]), 1,
+                        block.data() + (3 * shellP.ncenter() + xyz) * nPQ, 1);
+                C_DAXPY(nPQ, 1.0, const_cast<double*>(buffers[3 + xyz]), 1,
+                        block.data() + (3 * shellQ.ncenter() + xyz) * nPQ, 1);
+            }
+
+            auto accumulate = [&](int shell, size_t start, size_t size) {
+                std::lock_guard<std::mutex> lock(mutexes[shell]);
+                for (size_t x = 0; x < 3 * natom; ++x) {
+                    C_DAXPY(size * nocc, 1.0, temp.data() + x * size * nocc, 1, V.data() + (x * nso + start) * nocc, 1);
+                }
+            };
+            // V[p][i] <- (p|V|q)^x C[q][i]
+            C_DGEMM('N', 'N', 3 * natom * nP, nocc, nQ, 1.0, block.data(), nQ, Cocc + oQ * nocc, nocc, 0.0, temp.data(),
+                    nocc);
+            accumulate(P, oP, nP);
+            // V[q][i] <- (p|V|q)^x C[p][i]
+            if (P != Q) {
+                for (size_t x = 0; x < 3 * natom; ++x) {
+                    C_DGEMM('T', 'N', nQ, nocc, nP, 1.0, block.data() + x * nPQ, nQ, Cocc + oP * nocc, nocc, 0.0,
+                            temp.data() + x * nQ * nocc, nocc);
+                }
+                accumulate(Q, oQ, nQ);
+            }
+        }
+    }
+    return V;
+}
 
 std::shared_ptr<Matrix> RSCFDeriv::hessian_response() {
     // => Control Parameters <= //
@@ -601,8 +678,6 @@ std::shared_ptr<Matrix> RSCFDeriv::hessian_response() {
     // => Vpi <= //
     {
         // Potential derivatives
-        std::shared_ptr<OneBodyAOInt> Vint(integral_->ao_potential(1));
-
         auto Vmix = std::make_shared<Matrix>("Vmix", nso, nocc);
         auto Vmiy = std::make_shared<Matrix>("Vmiy", nso, nocc);
         auto Vmiz = std::make_shared<Matrix>("Vmiz", nso, nocc);
@@ -646,8 +721,12 @@ std::shared_ptr<Matrix> RSCFDeriv::hessian_response() {
         }
 #endif
 
-        const auto& shell_pairs = Vint->shellpairs();
-        size_t n_pairs = shell_pairs.size();
+        bool need_potential = true;
+#ifdef USING_BrianQC
+        need_potential = !brianEnable;
+#endif
+        std::vector<double> Vmi;
+        if (need_potential) Vmi = half_transformed_potential_deriv(*basisset_, *integral_, Cop[0], nocc);
         for (int A = 0; A < natom; A++) {
 #ifdef USING_BrianQC
             if (brianEnable) {
@@ -664,116 +743,10 @@ std::shared_ptr<Matrix> RSCFDeriv::hessian_response() {
                 C_DGEMM('N', 'N', nso, nocc, nso, 1.0, Vmnz[A - segmentAtomIndexStart]->get_pointer(), nso, Cocc->get_pointer(), nocc, 0.0, Vmiz->get_pointer(), nocc);
             } else {
 #endif
-            Vmix->zero();
-            Vmiy->zero();
-            Vmiz->zero();
-
-            for (size_t p = 0; p < n_pairs; ++p) {
-                auto P = shell_pairs[p].first;
-                auto Q = shell_pairs[p].second;
-                const auto & shellP = basisset_->shell(P);
-                const auto & shellQ = basisset_->shell(Q);
-                int aP = shellP.ncenter();
-                int aQ = shellQ.ncenter();
-                Vint->compute_shell_deriv1(P, Q);
-                const auto &buffers = Vint->buffers();
-                int nP = shellP.nfunction();
-                int nQ = shellQ.nfunction();
-                int oP = shellP.function_index();
-                int oQ = shellQ.function_index();
-
-                // buffer ordering is [Px, Py, Pz, Qx, Qy, Qz, A1x, A1y, A1z, A2x, ... ANy, ANz] where
-                // the Px is the x derivative of shell P and A1x is the derivative w.r.t. the position
-                // of the nuclear charge located on atom1.  There are therefore 6 + 3*natoms buffers.
-                const double* buf_x = buffers[3 * A + 6];
-                const double* buf_y = buffers[3 * A + 7];
-                const double* buf_z = buffers[3 * A + 8];
-                double scale = P == Q ? 0.5 : 1.0;
-
-                // Ax
-                for (int p = 0; p < nP; p++) {
-                    for (int q = 0; q < nQ; q++) {
-                        C_DAXPY(nocc, scale * (*buf_x), Cop[q + oQ], 1, Vmixp[p + oP], 1);
-                        C_DAXPY(nocc, scale * (*buf_x++), Cop[p + oP], 1, Vmixp[q + oQ], 1);
-                    }
-                }
-
-                // Ay
-                for (int p = 0; p < nP; p++) {
-                    for (int q = 0; q < nQ; q++) {
-                        C_DAXPY(nocc, scale * (*buf_y), Cop[q + oQ], 1, Vmiyp[p + oP], 1);
-                        C_DAXPY(nocc, scale * (*buf_y++), Cop[p + oP], 1, Vmiyp[q + oQ], 1);
-                    }
-                }
-
-                // Az
-                for (int p = 0; p < nP; p++) {
-                    for (int q = 0; q < nQ; q++) {
-                        C_DAXPY(nocc, scale * (*buf_z), Cop[q + oQ], 1, Vmizp[p + oP], 1);
-                        C_DAXPY(nocc, scale * (*buf_z++), Cop[p + oP], 1, Vmizp[q + oQ], 1);
-                    }
-                }
-
-                // (P| derivatives
-                if (aP == A) {
-                    const double* buf_x = buffers[0];
-                    const double* buf_y = buffers[1];
-                    const double* buf_z = buffers[2];
-                    // Px
-                    for (int p = 0; p < nP; p++) {
-                        for (int q = 0; q < nQ; q++) {
-                            C_DAXPY(nocc, scale * (*buf_x), Cop[q + oQ], 1, Vmixp[p + oP], 1);
-                            C_DAXPY(nocc, scale * (*buf_x++), Cop[p + oP], 1, Vmixp[q + oQ], 1);
-                        }
-                    }
-
-                    // Py
-                    for (int p = 0; p < nP; p++) {
-                        for (int q = 0; q < nQ; q++) {
-                            C_DAXPY(nocc, scale * (*buf_y), Cop[q + oQ], 1, Vmiyp[p + oP], 1);
-                            C_DAXPY(nocc, scale * (*buf_y++), Cop[p + oP], 1, Vmiyp[q + oQ], 1);
-                        }
-                    }
-
-                    // Pz
-                    for (int p = 0; p < nP; p++) {
-                        for (int q = 0; q < nQ; q++) {
-                            C_DAXPY(nocc, scale * (*buf_z), Cop[q + oQ], 1, Vmizp[p + oP], 1);
-                            C_DAXPY(nocc, scale * (*buf_z++), Cop[p + oP], 1, Vmizp[q + oQ], 1);
-                        }
-                    }
-                }
-
-                // |Q) derivatives
-                if (aQ == A) {
-                    const double* buf_x = buffers[3];
-                    const double* buf_y = buffers[4];
-                    const double* buf_z = buffers[5];
-                    // Qx
-                    for (int p = 0; p < nP; p++) {
-                        for (int q = 0; q < nQ; q++) {
-                            C_DAXPY(nocc, scale * (*buf_x), Cop[q + oQ], 1, Vmixp[p + oP], 1);
-                            C_DAXPY(nocc, scale * (*buf_x++), Cop[p + oP], 1, Vmixp[q + oQ], 1);
-                        }
-                    }
-
-                    // Qy
-                    for (int p = 0; p < nP; p++) {
-                        for (int q = 0; q < nQ; q++) {
-                            C_DAXPY(nocc, scale * (*buf_y), Cop[q + oQ], 1, Vmiyp[p + oP], 1);
-                            C_DAXPY(nocc, scale * (*buf_y++), Cop[p + oP], 1, Vmiyp[q + oQ], 1);
-                        }
-                    }
-
-                    // Qz
-                    for (int p = 0; p < nP; p++) {
-                        for (int q = 0; q < nQ; q++) {
-                            C_DAXPY(nocc, scale * (*buf_z), Cop[q + oQ], 1, Vmizp[p + oP], 1);
-                            C_DAXPY(nocc, scale * (*buf_z++), Cop[p + oP], 1, Vmizp[q + oQ], 1);
-                        }
-                    }
-                }
-            }
+            const size_t nmi = nso * static_cast<size_t>(nocc);
+            std::copy_n(Vmi.data() + (3 * A + 0) * nmi, nmi, Vmixp[0]);
+            std::copy_n(Vmi.data() + (3 * A + 1) * nmi, nmi, Vmiyp[0]);
+            std::copy_n(Vmi.data() + (3 * A + 2) * nmi, nmi, Vmizp[0]);
 #ifdef USING_BrianQC
             }
 #endif
@@ -807,7 +780,9 @@ std::shared_ptr<Matrix> RSCFDeriv::hessian_response() {
         std::vector<SharedMatrix> dGmats;
         std::vector<double**> pdG(3 * natom);
         std::vector<bool> pert_incore(3 * natom);
-        for (int a = 0; a < max_a; ++a)
+        const bool density_fitted = options_.get_str("SCF_TYPE").find("DF") != std::string::npos;
+        // Only the conventional algorithm accumulates in the AO basis
+        for (int a = 0; a < max_a && !density_fitted; ++a)
             dGmats.push_back(std::make_shared<Matrix>("G derivative contribution", nso, nso));
 
         auto Gpi = std::make_shared<Matrix>("MO G Deriv", nmo, nocc);
@@ -820,490 +795,24 @@ std::shared_ptr<Matrix> RSCFDeriv::hessian_response() {
         }
         next_Gpi = PSIO_ZERO;
 
-        if (options_.get_str("SCF_TYPE").find("DF") != std::string::npos) {
+        if (density_fitted) {
             /*
              *  The DF algorithm
              */
-            std::shared_ptr<BasisSet> auxiliary_ = get_basisset("DF_BASIS_SCF");
+            // Total density, to account for RHF
+            auto Dtot = Dt->clone();
+            Dtot->scale(2.0);
 
-            auto Pmnfactory =
-                std::make_shared<IntegralFactory>(auxiliary_, BasisSet::zero_ao_basis_set(), basisset_, basisset_);
-            auto PQfactory = std::make_shared<IntegralFactory>(auxiliary_, BasisSet::zero_ao_basis_set(), auxiliary_,
-                                                               BasisSet::zero_ao_basis_set());
-            int np = auxiliary_->nbf();
-            int nso = basisset_->nbf();
-            int nauxshell = auxiliary_->nshell();
-            int nshell = basisset_->nshell();
-            int maxp = auxiliary_->max_function_per_shell();
-
-            // Re-budget the perturbation batch for the threaded derivative loops
-            // below. Each of the nthreads worker threads keeps a private copy of
-            // the batch accumulators (nso^2 per in-core perturbation) plus an
-            // nP x nso^2 K-scratch, on top of the shared dGmats. Shrink max_a so
-            // that all the per-thread copies fit inside the 0.9*memory budget;
-            // the min(3*natom) cap keeps a single batch for small molecules.
-            int nthreads = Process::environment.get_n_threads();
-            {
-                size_t df_mem = 0.9 * memory_ / 8L;
-                size_t fixed = (size_t)nthreads * maxp * (size_t)nso * nso;
-                df_mem = (df_mem > 2 * fixed) ? df_mem - fixed : df_mem / 2;
-                size_t new_max_a = df_mem / ((size_t)(1 + nthreads) * (size_t)nso * nso);
-                // Batches must be atom-aligned: the loops mark a whole atom
-                // in-core when any of its perturbations falls in the batch and
-                // then write all three of its Fock derivatives, so max_a has to
-                // be a positive multiple of 3.
-                new_max_a = (new_max_a / 3) * 3;
-                if (new_max_a < 3) new_max_a = 3;
-                if (new_max_a > (size_t)(3 * natom)) new_max_a = 3 * natom;
-                max_a = new_max_a;
-                dGmats.clear();
-                for (size_t a = 0; a < max_a; ++a)
-                    dGmats.push_back(std::make_shared<Matrix>("G derivative contribution", nso, nso));
-            }
-
-            auto Amn = std::make_shared<Matrix>("(A|mn)", np, nso * nso);
-            auto Ami = std::make_shared<Matrix>("(A|mi)", np, nso * nocc);
-            auto Aij = std::make_shared<Matrix>("(A|ij)", np, nocc * nocc);
-            auto Bmn = std::make_shared<Matrix>("Minv[B][A] (A|mn)", np, nso * nso);
-            auto Tmn = std::make_shared<Matrix>("Tmn", np, nso * nso);
-            auto TempP = std::make_shared<Matrix>("Temp[P]", 9, maxp);
-            auto TempPmn = std::make_shared<Matrix>("Temp[P][mn]", maxp, nso * nso);
-            auto c = std::make_shared<Vector>("c[A] = (mn|A) D[m][n]", np);
-            auto d = std::make_shared<Vector>("d[A] = Minv[A][B] C[B]", np);
-            double** Amnp = Amn->pointer();
-            double** Amip = Ami->pointer();
-            double** Aijp = Aij->pointer();
-            double** Bmnp = Bmn->pointer();
-            double** pTmn = Tmn->pointer();
-            double** pTempP = TempP->pointer();
-            double** pTmpPmn = TempPmn->pointer();
-            double* cp = c->pointer();
-            double* dp = d->pointer();
-
-            // This probably shouldn't be recomputed here; we already needed it to get the
-            // second derivative integrals.  One fine day, this should be refactored.
-            auto metric = std::make_shared<FittingMetric>(auxiliary_, true);
-            metric->form_full_eig_inverse(options_.get_double("DF_FITTING_CONDITION"));
-            SharedMatrix PQ = metric->get_metric();
-            double** PQp = PQ->pointer();
-
-            // Same applies to these terms.  There are already hooks to compute c and d vectors, and store them on disk,
-            // so we should make better use of those intermediates between the second derivative integrals and these
-            // first derivative terms needed for the Fock matrix derivatives.
-            //
-            // The (A|mn) build writes disjoint aux-function columns per P, so it
-            // threads over P with per-thread engines without any reduction. The
-            // perturbation-batched metric and (A|mn)^x derivative loops below are
-            // threaded too: they accumulate into per-perturbation Fock-derivative
-            // matrices keyed by shell centers (not partitioned by P), so each
-            // thread scatters into a private copy of the batch and the copies are
-            // reduced into dGmats afterward. max_a was shrunk above to keep those
-            // per-thread copies within the memory budget.
-            std::vector<std::shared_ptr<TwoBodyAOInt>> Amn_ints(nthreads);
-            Amn_ints[0] = std::shared_ptr<TwoBodyAOInt>(Pmnfactory->eri(2));
-            for (int t = 1; t < nthreads; ++t) Amn_ints[t] = std::shared_ptr<TwoBodyAOInt>(Amn_ints[0]->clone());
-#pragma omp parallel for schedule(dynamic) num_threads(nthreads)
-            for (int P = 0; P < nauxshell; ++P) {
-                int thread = 0;
-#ifdef _OPENMP
-                thread = omp_get_thread_num();
-#endif
-                int nP = auxiliary_->shell(P).nfunction();
-                int oP = auxiliary_->shell(P).function_index();
-                for (int M = 0; M < nshell; ++M) {
-                    int nM = basisset_->shell(M).nfunction();
-                    int oM = basisset_->shell(M).function_index();
-                    for (int N = 0; N < nshell; ++N) {
-                        int nN = basisset_->shell(N).nfunction();
-                        int oN = basisset_->shell(N).function_index();
-
-                        Amn_ints[thread]->compute_shell(P, 0, M, N);
-                        const double* buffer = Amn_ints[thread]->buffer();
-
-                        for (int p = oP; p < oP+nP; p++) {
-                            for (int m = oM; m < oM+nM; m++) {
-                                for (int n = oN; n < oN+nN; n++) {
-                                    Amnp[p][m*nso+n] = (*buffer++);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // c[A] = (A|mn) D[m][n]
-            C_DGEMV('N', np, nso*(size_t)nso, 1.0, Amnp[0], nso*(size_t)nso, Dap[0], 1, 0.0, cp, 1);
-            // (A|mj) = (A|mn) C[n][j]
-            C_DGEMM('N','N',np*(size_t)nso,nocc,nso,1.0,Amnp[0],nso,Cop[0],nocc,0.0,Amip[0],nocc);
-            // (A|ij) = (A|mj) C[m][i]
-            #pragma omp parallel for
-            for (int p = 0; p < np; p++) {
-                C_DGEMM('T','N',nocc,nocc,nso,1.0,Amip[p],nocc,Cop[0],nocc,0.0,&Aijp[0][p * (size_t) nocc * nocc],nocc);
-            }
-
-            // d[A] = Minv[A][B] c[B]  (factor of 2, to account for RHF)
-            C_DGEMV('n', np, np, 2.0, PQp[0], np, cp, 1, 0.0, dp, 1);
-
-            // B[B][m,n] = Minv[A][B] (A|mn)
-            C_DGEMM('n', 'n', np, nso * nso, np, 1.0, PQp[0], np, Amnp[0], nso * nso, 0.0, Bmnp[0], nso * nso);
-
-            // T[p][m,n] = B[p][r,n] D[m,r]
-#pragma omp parallel for
-            for (int p = 0; p < np; ++p)
-                C_DGEMM('t', 'n', nso, nso, nso, 1.0, Dap[0], nso, Bmnp[p], nso, 0.0, pTmn[p], nso);
-
-            // Per-thread integral engines, batch accumulators, and scratch for the
-            // threaded metric and (A|mn)^x derivative loops. Each thread scatters
-            // its P contributions into a private copy of the batch (dG_thread) via
-            // its own pdG map; the copies are reduced into dGmats after the loops.
-            std::vector<std::shared_ptr<TwoBodyAOInt>> PQ_ints(nthreads), Pmn_ints(nthreads);
-            PQ_ints[0] = std::shared_ptr<TwoBodyAOInt>(PQfactory->eri(2));
-            Pmn_ints[0] = std::shared_ptr<TwoBodyAOInt>(Pmnfactory->eri(2));
-            for (int t = 1; t < nthreads; ++t) {
-                PQ_ints[t] = std::shared_ptr<TwoBodyAOInt>(PQ_ints[0]->clone());
-                Pmn_ints[t] = std::shared_ptr<TwoBodyAOInt>(Pmn_ints[0]->clone());
-            }
-            std::vector<std::vector<SharedMatrix>> dG_thread(nthreads);
-            std::vector<std::vector<double**>> pdG_thread(nthreads, std::vector<double**>(3 * natom));
-            std::vector<SharedMatrix> TempP_thread(nthreads), TempPmn_thread(nthreads);
-            for (int t = 0; t < nthreads; ++t) {
-                for (size_t a = 0; a < max_a; ++a)
-                    dG_thread[t].push_back(std::make_shared<Matrix>("G deriv thread", nso, nso));
-                TempP_thread[t] = std::make_shared<Matrix>("Temp[P] thread", 9, maxp);
-                TempPmn_thread[t] = std::make_shared<Matrix>("Temp[P][mn] thread", maxp, nso * nso);
-            }
-
-            for (int A = 0; A < 3 * natom; A += max_a) {
-                int nA = (A + max_a >= 3 * natom ? 3 * natom - A : max_a);
-
-                // Keep track of which centers are loaded into memory, so we know when to skip
-                std::fill(pert_incore.begin(), pert_incore.end(), false);
-                std::fill(pdG.begin(), pdG.end(), (double**)nullptr);
-                for (int a = 0; a < nA; a++) {
-                    pert_incore[floor((A + a) / 3.0)] = true;
-                    pdG[A + a] = dGmats[a]->pointer();
-                    dGmats[a]->zero();
-                }
-                // Map each thread's private accumulator copies onto the in-core
-                // perturbations and zero them for this batch.
-                for (int t = 0; t < nthreads; ++t) {
-                    std::fill(pdG_thread[t].begin(), pdG_thread[t].end(), (double**)nullptr);
-                    for (int a = 0; a < nA; a++) {
-                        pdG_thread[t][A + a] = dG_thread[t][a]->pointer();
-                        dG_thread[t][a]->zero();
-                    }
-                }
-
-#pragma omp parallel for schedule(dynamic) num_threads(nthreads)
-                for (int P = 0; P < nauxshell; ++P) {
-                    int thread = 0;
-#ifdef _OPENMP
-                    thread = omp_get_thread_num();
-#endif
-                    auto& pdG = pdG_thread[thread];
-                    double** pTempP = TempP_thread[thread]->pointer();
-                    double** pTmpPmn = TempPmn_thread[thread]->pointer();
-                    int nP = auxiliary_->shell(P).nfunction();
-                    int oP = auxiliary_->shell(P).function_index();
-                    int Pcenter = auxiliary_->shell(P).ncenter();
-                    int Pncart = auxiliary_->shell(P).ncartesian();
-                    int Px = 3 * Pcenter + 0;
-                    int Py = 3 * Pcenter + 1;
-                    int Pz = 3 * Pcenter + 2;
-                    for (int Q = 0; Q < nauxshell; ++Q) {
-                        int nQ = auxiliary_->shell(Q).nfunction();
-                        int oQ = auxiliary_->shell(Q).function_index();
-                        int Qcenter = auxiliary_->shell(Q).ncenter();
-                        int Qncart = auxiliary_->shell(Q).ncartesian();
-                        int Qx = 3 * Qcenter + 0;
-                        int Qy = 3 * Qcenter + 1;
-                        int Qz = 3 * Qcenter + 2;
-
-
-                        if (!pert_incore[Pcenter] && !pert_incore[Qcenter]) continue;
-
-                        PQ_ints[thread]->compute_shell_deriv1(P, 0, Q, 0);
-                        const auto& buffers = PQ_ints[thread]->buffers();
-                        const double* PxBuf = buffers[0];
-                        const double* PyBuf = buffers[1];
-                        const double* PzBuf = buffers[2];
-                        const double* QxBuf = buffers[3];
-                        const double* QyBuf = buffers[4];
-                        const double* QzBuf = buffers[5];
-
-                        if (pert_incore[Pcenter]) {
-                            // J terms
-                            // Px
-                            C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(PxBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                            C_DGEMV('t', nP, nso * nso, -1.0, Bmnp[oP], nso * nso, pTempP[0], 1, 1.0, pdG[Px][0], 1);
-                            // Py
-                            C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(PyBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                            C_DGEMV('t', nP, nso * nso, -1.0, Bmnp[oP], nso * nso, pTempP[0], 1, 1.0, pdG[Py][0], 1);
-                            // Pz
-                            C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(PzBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                            C_DGEMV('t', nP, nso * nso, -1.0, Bmnp[oP], nso * nso, pTempP[0], 1, 1.0, pdG[Pz][0], 1);
-
-                            if (Kscale) {
-                                // K terms
-                                // Px
-                                C_DGEMM('n', 'n', nP, nso * nso, nQ, 1.0, const_cast<double*>(PxBuf), nQ, pTmn[oQ],
-                                        nso * nso, 0.0, pTmpPmn[0], nso * nso);
-                                for (int p = 0; p < nP; ++p)
-                                    C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p + oP], nso, pTmpPmn[p], nso, 1.0,
-                                            pdG[Px][0], nso);
-                                // Py
-                                C_DGEMM('n', 'n', nP, nso * nso, nQ, 1.0, const_cast<double*>(PyBuf), nQ, pTmn[oQ],
-                                        nso * nso, 0.0, pTmpPmn[0], nso * nso);
-                                for (int p = 0; p < nP; ++p)
-                                    C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p + oP], nso, pTmpPmn[p], nso, 1.0,
-                                            pdG[Py][0], nso);
-                                // Pz
-                                C_DGEMM('n', 'n', nP, nso * nso, nQ, 1.0, const_cast<double*>(PzBuf), nQ, pTmn[oQ],
-                                        nso * nso, 0.0, pTmpPmn[0], nso * nso);
-                                for (int p = 0; p < nP; ++p)
-                                    C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p + oP], nso, pTmpPmn[p], nso, 1.0,
-                                            pdG[Pz][0], nso);
-                            }
-                        }
-                        if (pert_incore[Qcenter]) {
-                            // J terms
-                            // Qx
-                            C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(QxBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                            C_DGEMV('t', nP, nso * nso, -1.0, Bmnp[oP], nso * nso, pTempP[0], 1, 1.0, pdG[Qx][0], 1);
-                            // Qy
-                            C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(QyBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                            C_DGEMV('t', nP, nso * nso, -1.0, Bmnp[oP], nso * nso, pTempP[0], 1, 1.0, pdG[Qy][0], 1);
-                            // Qz
-                            C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(QzBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                            C_DGEMV('t', nP, nso * nso, -1.0, Bmnp[oP], nso * nso, pTempP[0], 1, 1.0, pdG[Qz][0], 1);
-
-                            if (Kscale) {
-                                // K terms
-                                // Qx
-                                C_DGEMM('n', 'n', nP, nso * nso, nQ, 1.0, const_cast<double*>(QxBuf), nQ, pTmn[oQ],
-                                        nso * nso, 0.0, pTmpPmn[0], nso * nso);
-                                for (int p = 0; p < nP; ++p)
-                                    C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p + oP], nso, pTmpPmn[p], nso, 1.0,
-                                            pdG[Qx][0], nso);
-                                // Qy
-                                C_DGEMM('n', 'n', nP, nso * nso, nQ, 1.0, const_cast<double*>(QyBuf), nQ, pTmn[oQ],
-                                        nso * nso, 0.0, pTmpPmn[0], nso * nso);
-                                for (int p = 0; p < nP; ++p)
-                                    C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p + oP], nso, pTmpPmn[p], nso, 1.0,
-                                            pdG[Qy][0], nso);
-                                // Qz
-                                C_DGEMM('n', 'n', nP, nso * nso, nQ, 1.0, const_cast<double*>(QzBuf), nQ, pTmn[oQ],
-                                        nso * nso, 0.0, pTmpPmn[0], nso * nso);
-                                for (int p = 0; p < nP; ++p)
-                                    C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p + oP], nso, pTmpPmn[p], nso, 1.0,
-                                            pdG[Qz][0], nso);
-                            }
-                        }
-                    }
-                }
-
-#pragma omp parallel for schedule(dynamic) num_threads(nthreads)
-                for (int P = 0; P < nauxshell; ++P) {
-                    int thread = 0;
-#ifdef _OPENMP
-                    thread = omp_get_thread_num();
-#endif
-                    auto& pdG = pdG_thread[thread];
-                    double** pTempP = TempP_thread[thread]->pointer();
-                    int nP = auxiliary_->shell(P).nfunction();
-                    int oP = auxiliary_->shell(P).function_index();
-                    int Pcenter = auxiliary_->shell(P).ncenter();
-                    int Pncart = auxiliary_->shell(P).ncartesian();
-                    int Px = 3 * Pcenter + 0;
-                    int Py = 3 * Pcenter + 1;
-                    int Pz = 3 * Pcenter + 2;
-                    for (int M = 0; M < nshell; ++M) {
-                        int nM = basisset_->shell(M).nfunction();
-                        int oM = basisset_->shell(M).function_index();
-                        int Mcenter = basisset_->shell(M).ncenter();
-                        int Mncart = basisset_->shell(M).ncartesian();
-                        int mx = 3 * Mcenter + 0;
-                        int my = 3 * Mcenter + 1;
-                        int mz = 3 * Mcenter + 2;
-                        for (int N = 0; N < nshell; ++N) {
-                            int nN = basisset_->shell(N).nfunction();
-                            int oN = basisset_->shell(N).function_index();
-                            int Ncenter = basisset_->shell(N).ncenter();
-                            int Nncart = basisset_->shell(N).ncartesian();
-                            int nx = 3 * Ncenter + 0;
-                            int ny = 3 * Ncenter + 1;
-                            int nz = 3 * Ncenter + 2;
-
-
-                            if (!pert_incore[Pcenter] && !pert_incore[Mcenter] && !pert_incore[Ncenter]) continue;
-
-                            Pmn_ints[thread]->compute_shell_deriv1(P, 0, M, N);
-                            const auto& buffers = Pmn_ints[thread]->buffers();
-                            const double* PxBuf = buffers[0];
-                            const double* PyBuf = buffers[1];
-                            const double* PzBuf = buffers[2];
-                            const double* mxBuf = buffers[3];
-                            const double* myBuf = buffers[4];
-                            const double* mzBuf = buffers[5];
-                            const double* nxBuf = buffers[6];
-                            const double* nyBuf = buffers[7];
-                            const double* nzBuf = buffers[8];
-
-                            /*
-                             * J terms have 2 contributions:
-                             *      F^x[m][n] <- (P|mn)^x d[P]
-                             * and
-                             *      F^x[r][s] <- D[m][n] (P|mn)^x B[P][r,s]
-                             * The second term factorizes into...
-                             * ... Temp[P] = D[m][n] (P|mn)^x ...
-                             * ... and then F^x[r][s] <- Temp[P] B[P][r,s]  (factor of 2 for RHF)
-                             */
-
-                            size_t delta = 0L;
-                            for (int p = 0; p < nP; ++p) {
-                                double valPx = 0, valPy = 0, valPz = 0;
-                                double valmx = 0, valmy = 0, valmz = 0;
-                                double valnx = 0, valny = 0, valnz = 0;
-                                for (int m = oM; m < nM + oM; ++m) {
-                                    for (int n = oN; n < nN + oN; ++n) {
-                                        valPx += Dap[m][n] * PxBuf[delta];
-                                        valPy += Dap[m][n] * PyBuf[delta];
-                                        valPz += Dap[m][n] * PzBuf[delta];
-                                        valmx += Dap[m][n] * mxBuf[delta];
-                                        valmy += Dap[m][n] * myBuf[delta];
-                                        valmz += Dap[m][n] * mzBuf[delta];
-                                        valnx += Dap[m][n] * nxBuf[delta];
-                                        valny += Dap[m][n] * nyBuf[delta];
-                                        valnz += Dap[m][n] * nzBuf[delta];
-                                        ++delta;
-                                    }
-                                }
-                                pTempP[0][p] = valPx;
-                                pTempP[1][p] = valPy;
-                                pTempP[2][p] = valPz;
-                                pTempP[3][p] = valmx;
-                                pTempP[4][p] = valmy;
-                                pTempP[5][p] = valmz;
-                                pTempP[6][p] = valnx;
-                                pTempP[7][p] = valny;
-                                pTempP[8][p] = valnz;
-                            }
-
-                            if (pert_incore[Pcenter]) {
-                                // J Terms
-                                size_t delta = 0L;
-                                for (int p = oP; p < oP + nP; ++p) {
-                                    for (int m = oM; m < nM + oM; ++m) {
-                                        for (int n = oN; n < nN + oN; ++n) {
-                                            pdG[Px][m][n] += PxBuf[delta] * dp[p];
-                                            pdG[Py][m][n] += PyBuf[delta] * dp[p];
-                                            pdG[Pz][m][n] += PzBuf[delta] * dp[p];
-                                            ++delta;
-                                        }
-                                    }
-                                }
-                                C_DGEMV('t', nP, nso * nso, 2.0, Bmnp[oP], nso * nso, pTempP[0], 1, 1.0, pdG[Px][0], 1);
-                                C_DGEMV('t', nP, nso * nso, 2.0, Bmnp[oP], nso * nso, pTempP[1], 1, 1.0, pdG[Py][0], 1);
-                                C_DGEMV('t', nP, nso * nso, 2.0, Bmnp[oP], nso * nso, pTempP[2], 1, 1.0, pdG[Pz][0], 1);
-                                // K Terms
-                                if (Kscale) {
-                                    for (int p = 0; p < nP; ++p)
-                                        C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale,
-                                                const_cast<double*>(PxBuf) + p * nM * nN, nN, &pTmn[oP + p][oM * nso],
-                                                nso, 1.0, pdG[Px][oN], nso);
-                                    for (int p = 0; p < nP; ++p)
-                                        C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale,
-                                                const_cast<double*>(PyBuf) + p * nM * nN, nN, &pTmn[oP + p][oM * nso],
-                                                nso, 1.0, pdG[Py][oN], nso);
-                                    for (int p = 0; p < nP; ++p)
-                                        C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale,
-                                                const_cast<double*>(PzBuf) + p * nM * nN, nN, &pTmn[oP + p][oM * nso],
-                                                nso, 1.0, pdG[Pz][oN], nso);
-                                }
-                            }
-                            if (pert_incore[Mcenter]) {
-                                // J Terms
-                                size_t delta = 0L;
-                                for (int p = oP; p < oP + nP; ++p) {
-                                    for (int m = oM; m < nM + oM; ++m) {
-                                        for (int n = oN; n < nN + oN; ++n) {
-                                            pdG[mx][m][n] += mxBuf[delta] * dp[p];
-                                            pdG[my][m][n] += myBuf[delta] * dp[p];
-                                            pdG[mz][m][n] += mzBuf[delta] * dp[p];
-                                            ++delta;
-                                        }
-                                    }
-                                }
-                                C_DGEMV('t', nP, nso * nso, 2.0, Bmnp[oP], nso * nso, pTempP[3], 1, 1.0, pdG[mx][0], 1);
-                                C_DGEMV('t', nP, nso * nso, 2.0, Bmnp[oP], nso * nso, pTempP[4], 1, 1.0, pdG[my][0], 1);
-                                C_DGEMV('t', nP, nso * nso, 2.0, Bmnp[oP], nso * nso, pTempP[5], 1, 1.0, pdG[mz][0], 1);
-                                // K Terms
-                                if (Kscale) {
-                                    for (int p = 0; p < nP; ++p)
-                                        C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale,
-                                                const_cast<double*>(mxBuf) + p * nM * nN, nN, &pTmn[oP + p][oM * nso],
-                                                nso, 1.0, pdG[mx][oN], nso);
-                                    for (int p = 0; p < nP; ++p)
-                                        C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale,
-                                                const_cast<double*>(myBuf) + p * nM * nN, nN, &pTmn[oP + p][oM * nso],
-                                                nso, 1.0, pdG[my][oN], nso);
-                                    for (int p = 0; p < nP; ++p)
-                                        C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale,
-                                                const_cast<double*>(mzBuf) + p * nM * nN, nN, &pTmn[oP + p][oM * nso],
-                                                nso, 1.0, pdG[mz][oN], nso);
-                                }
-                            }
-                            if (pert_incore[Ncenter]) {
-                                // J Terms
-                                size_t delta = 0L;
-                                for (int p = oP; p < oP + nP; ++p) {
-                                    for (int m = oM; m < nM + oM; ++m) {
-                                        for (int n = oN; n < nN + oN; ++n) {
-                                            pdG[nx][m][n] += nxBuf[delta] * dp[p];
-                                            pdG[ny][m][n] += nyBuf[delta] * dp[p];
-                                            pdG[nz][m][n] += nzBuf[delta] * dp[p];
-                                            ++delta;
-                                        }
-                                    }
-                                }
-                                C_DGEMV('t', nP, nso * nso, 2.0, Bmnp[oP], nso * nso, pTempP[6], 1, 1.0, pdG[nx][0], 1);
-                                C_DGEMV('t', nP, nso * nso, 2.0, Bmnp[oP], nso * nso, pTempP[7], 1, 1.0, pdG[ny][0], 1);
-                                C_DGEMV('t', nP, nso * nso, 2.0, Bmnp[oP], nso * nso, pTempP[8], 1, 1.0, pdG[nz][0], 1);
-                                // K Terms
-                                if (Kscale) {
-                                    for (int p = 0; p < nP; ++p)
-                                        C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale,
-                                                const_cast<double*>(nxBuf) + p * nM * nN, nN, &pTmn[oP + p][oM * nso],
-                                                nso, 1.0, pdG[nx][oN], nso);
-                                    for (int p = 0; p < nP; ++p)
-                                        C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale,
-                                                const_cast<double*>(nyBuf) + p * nM * nN, nN, &pTmn[oP + p][oM * nso],
-                                                nso, 1.0, pdG[ny][oN], nso);
-                                    for (int p = 0; p < nP; ++p)
-                                        C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale,
-                                                const_cast<double*>(nzBuf) + p * nM * nN, nN, &pTmn[oP + p][oM * nso],
-                                                nso, 1.0, pdG[nz][oN], nso);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Reduce the per-thread batch accumulators into the shared dGmats.
-                for (int a = 0; a < nA; ++a)
-                    for (int t = 0; t < nthreads; ++t)
-                        dGmats[a]->add(dG_thread[t][a]);
-
-                for (int a = 0; a < nA; ++a) {
-                    // Symmetrize the derivative Fock contributions
-                    SharedMatrix G = dGmats[a];
-                    G->add(G->transpose());
-                    Gpi->transform(C, G, Cocc);
-                    Gpi->scale(0.5);
-                    psio_->write(PSIF_HESS, "Gpi^A", (char*)pGpi[0], static_cast<size_t>(nmo) * nocc * sizeof(double),
-                                 next_Gpi, &next_Gpi);
-                }
-
-            }  // End loop over A batches
+            const DFDerivHelper helper(basisset_, get_basisset("DF_BASIS_SCF"),
+                                       options_.get_double("DF_FITTING_CONDITION"),
+                                       Process::environment.get_n_threads());
+            const size_t npi = nmo * static_cast<size_t>(nocc);
+            helper.fock_derivatives(Dtot->pointer(), {{Cp[0], nmo, nocc}}, Kscale, memory,
+                                    [&](int, int pert, const double* G) {
+                                        next_Gpi = psio_get_address(PSIO_ZERO, pert * npi * sizeof(double));
+                                        psio_->write(PSIF_HESS, "Gpi^A", (char*)G, npi * sizeof(double), next_Gpi,
+                                                     &next_Gpi);
+                                    });
 
         } else {
             /*
@@ -3476,7 +2985,6 @@ void USCFDeriv::potential_deriv(std::shared_ptr<Matrix> C,
                                 std::shared_ptr<Matrix> Cocc,
                                 int nso, int nocc, int nvir, bool alpha)
 {
-    std::shared_ptr<OneBodyAOInt> Vint(integral_->ao_potential(1));
     size_t nmo = nocc + nvir;
     int natom = molecule_->natom();
 
@@ -3526,8 +3034,12 @@ void USCFDeriv::potential_deriv(std::shared_ptr<Matrix> C,
     }
 #endif
 
-    const auto& shell_pairs = Vint->shellpairs();
-    size_t n_pairs = shell_pairs.size();
+    bool need_potential = true;
+#ifdef USING_BrianQC
+    need_potential = !brianEnable;
+#endif
+    std::vector<double> Vmi;
+    if (need_potential) Vmi = half_transformed_potential_deriv(*basisset_, *integral_, Cop[0], nocc);
     for (int A = 0; A < natom; A++) {
 #ifdef USING_BrianQC
         if (brianEnable) {
@@ -3544,115 +3056,10 @@ void USCFDeriv::potential_deriv(std::shared_ptr<Matrix> C,
             C_DGEMM('N', 'N', nso, nocc, nso, 1.0, Vmnz[A - segmentAtomIndexStart]->get_pointer(), nso, Cocc->get_pointer(), nocc, 0.0, Vmiz->get_pointer(), nocc);
         } else {
 #endif
-        Vmix->zero();
-        Vmiy->zero();
-        Vmiz->zero();
-
-        for (size_t p = 0; p < n_pairs; ++p) {
-            auto P = shell_pairs[p].first;
-            auto Q = shell_pairs[p].second;
-            const auto & shellP = basisset_->shell(P);
-            const auto & shellQ = basisset_->shell(Q);
-            int aP = shellP.ncenter();
-            int aQ = shellQ.ncenter();
-            Vint->compute_shell_deriv1(P, Q);
-            const auto &buffers = Vint->buffers();
-            int nP = shellP.nfunction();
-            int nQ = shellQ.nfunction();
-            int oP = shellP.function_index();
-            int oQ = shellQ.function_index();
-
-            // buffer ordering is [Px, Py, Pz, Qx, Qy, Qz, A1x, A1y, A1z, A1x, ... ANy, ANz]
-            // where the Px is the x derivative of shell P and A1x is the derivative w.r.t.
-            // the nuclear charge located on atom1.  There are therefore 6 + 3*natoms buffers.
-            const double* buf_x = buffers[3 * A + 6];
-            const double* buf_y = buffers[3 * A + 7];
-            const double* buf_z = buffers[3 * A + 8];
-            double scale = P == Q ? 0.5 : 1.0;
-            // Ax
-            for (int p = 0; p < nP; p++) {
-                for (int q = 0; q < nQ; q++) {
-                    C_DAXPY(nocc, scale * (*buf_x), Cop[q + oQ], 1, Vmixp[p + oP], 1);
-                    C_DAXPY(nocc, scale * (*buf_x++), Cop[p + oP], 1, Vmixp[q + oQ], 1);
-                }
-            }
-
-            // Ay
-            for (int p = 0; p < nP; p++) {
-                for (int q = 0; q < nQ; q++) {
-                    C_DAXPY(nocc, scale * (*buf_y), Cop[q + oQ], 1, Vmiyp[p + oP], 1);
-                    C_DAXPY(nocc, scale * (*buf_y++), Cop[p + oP], 1, Vmiyp[q + oQ], 1);
-                }
-            }
-
-            // Az
-            for (int p = 0; p < nP; p++) {
-                for (int q = 0; q < nQ; q++) {
-                    C_DAXPY(nocc, scale * (*buf_z), Cop[q + oQ], 1, Vmizp[p + oP], 1);
-                    C_DAXPY(nocc, scale * (*buf_z++), Cop[p + oP], 1, Vmizp[q + oQ], 1);
-                }
-            }
-
-            // (P| derivatives
-            if (aP == A) {
-                const double* buf_x = buffers[0];
-                const double* buf_y = buffers[1];
-                const double* buf_z = buffers[2];
-                // Px
-                for (int p = 0; p < nP; p++) {
-                    for (int q = 0; q < nQ; q++) {
-                        C_DAXPY(nocc, scale * (*buf_x), Cop[q + oQ], 1, Vmixp[p + oP], 1);
-                        C_DAXPY(nocc, scale * (*buf_x++), Cop[p + oP], 1, Vmixp[q + oQ], 1);
-                    }
-                }
-
-                // Py
-                for (int p = 0; p < nP; p++) {
-                    for (int q = 0; q < nQ; q++) {
-                        C_DAXPY(nocc, scale * (*buf_y), Cop[q + oQ], 1, Vmiyp[p + oP], 1);
-                        C_DAXPY(nocc, scale * (*buf_y++), Cop[p + oP], 1, Vmiyp[q + oQ], 1);
-                    }
-                }
-
-                // Pz
-                for (int p = 0; p < nP; p++) {
-                    for (int q = 0; q < nQ; q++) {
-                        C_DAXPY(nocc, scale * (*buf_z), Cop[q + oQ], 1, Vmizp[p + oP], 1);
-                        C_DAXPY(nocc, scale * (*buf_z++), Cop[p + oP], 1, Vmizp[q + oQ], 1);
-                    }
-                }
-            }
-
-            // |Q) derivatives
-            if (aQ == A) {
-                const double* buf_x = buffers[3];
-                const double* buf_y = buffers[4];
-                const double* buf_z = buffers[5];
-                // Qx
-                for (int p = 0; p < nP; p++) {
-                    for (int q = 0; q < nQ; q++) {
-                        C_DAXPY(nocc, scale * (*buf_x), Cop[q + oQ], 1, Vmixp[p + oP], 1);
-                        C_DAXPY(nocc, scale * (*buf_x++), Cop[p + oP], 1, Vmixp[q + oQ], 1);
-                    }
-                }
-
-                // Qy
-                for (int p = 0; p < nP; p++) {
-                    for (int q = 0; q < nQ; q++) {
-                        C_DAXPY(nocc, scale * (*buf_y), Cop[q + oQ], 1, Vmiyp[p + oP], 1);
-                        C_DAXPY(nocc, scale * (*buf_y++), Cop[p + oP], 1, Vmiyp[q + oQ], 1);
-                    }
-                }
-
-                // Qz
-                for (int p = 0; p < nP; p++) {
-                    for (int q = 0; q < nQ; q++) {
-                        C_DAXPY(nocc, scale * (*buf_z), Cop[q + oQ], 1, Vmizp[p + oP], 1);
-                        C_DAXPY(nocc, scale * (*buf_z++), Cop[p + oP], 1, Vmizp[q + oQ], 1);
-                    }
-                }
-            }
-        }
+        const size_t nmi = nso * static_cast<size_t>(nocc);
+        std::copy_n(Vmi.data() + (3 * A + 0) * nmi, nmi, Vmixp[0]);
+        std::copy_n(Vmi.data() + (3 * A + 1) * nmi, nmi, Vmiyp[0]);
+        std::copy_n(Vmi.data() + (3 * A + 2) * nmi, nmi, Vmizp[0]);
 #ifdef USING_BrianQC
         }
 #endif
@@ -3701,7 +3108,9 @@ void USCFDeriv::JK_deriv1(std::shared_ptr<Matrix> D1,
     std::vector<SharedMatrix> dGmats;
     std::vector<double**> pdG(3*natom);
     std::vector<bool> pert_incore(3*natom);
-    for(int a = 0; a < max_a; ++a)
+    const bool density_fitted = options_.get_str("SCF_TYPE").find("DF") != std::string::npos;
+    // Only the conventional algorithm accumulates in the AO basis
+    for(int a = 0; a < max_a && !density_fitted; ++a)
         dGmats.push_back(std::make_shared<Matrix>("G derivative contribution", nso, nso));
 
     auto Gpi = std::make_shared<Matrix>("MO G Deriv", nmo, nocc);
@@ -3716,434 +3125,18 @@ void USCFDeriv::JK_deriv1(std::shared_ptr<Matrix> D1,
 
     next_Gpi = PSIO_ZERO;
 
-    if (options_.get_str("SCF_TYPE").find("DF") != std::string::npos){
+    if (density_fitted) {
         /*
          *  The DF algorithm
          */
-        std::shared_ptr<BasisSet> auxiliary_ = get_basisset("DF_BASIS_SCF");
-
-        auto Pmnfactory = std::make_shared<IntegralFactory>(auxiliary_, BasisSet::zero_ao_basis_set(), basisset_, basisset_);
-        auto PQfactory = std::make_shared<IntegralFactory>(auxiliary_, BasisSet::zero_ao_basis_set(), auxiliary_, BasisSet::zero_ao_basis_set());
-        int np = auxiliary_->nbf();
-        int nso = basisset_->nbf();
-        int nauxshell = auxiliary_->nshell();
-        int nshell = basisset_->nshell();
-        int maxp = auxiliary_->max_function_per_shell();
-
-        // Re-budget the perturbation batch for the threaded derivative loops
-        // below so each thread's private accumulator copies fit in memory
-        // (see RSCFDeriv::hessian_response for the rationale).
-        int nthreads = Process::environment.get_n_threads();
-        {
-            size_t df_mem = 0.9 * memory_ / 8L;
-            size_t fixed = (size_t)nthreads * maxp * (size_t)nso * nso;
-            df_mem = (df_mem > 2 * fixed) ? df_mem - fixed : df_mem / 2;
-            size_t new_max_a = df_mem / ((size_t)(1 + nthreads) * (size_t)nso * nso);
-            // Batches must be atom-aligned: the loops mark a whole atom in-core
-            // when any of its perturbations falls in the batch and then write all
-            // three of its Fock derivatives, so max_a has to be a positive
-            // multiple of 3.
-            new_max_a = (new_max_a / 3) * 3;
-            if (new_max_a < 3) new_max_a = 3;
-            if (new_max_a > (size_t)(3 * natom)) new_max_a = 3 * natom;
-            max_a = new_max_a;
-            dGmats.clear();
-            for (size_t a = 0; a < max_a; ++a)
-                dGmats.push_back(std::make_shared<Matrix>("G derivative contribution", nso, nso));
-        }
-
-        auto Amn = std::make_shared<Matrix>("(A|mn)", np, nso*nso);
-        auto Ami = std::make_shared<Matrix>("(A|mi)", np, nso*nocc);
-        auto Aij = std::make_shared<Matrix>("(A|ij)", np, nocc*nocc);
-        auto Bmn = std::make_shared<Matrix>("Minv[B][A] (A|mn)", np, nso*nso);
-        auto Tmn = std::make_shared<Matrix>("Tmn", np, nso*nso);
-        auto TempP = std::make_shared<Matrix>("Temp[P]", 9, maxp);
-        auto TempPmn = std::make_shared<Matrix>("Temp[P][mn]", maxp, nso*nso);
-        auto c = std::make_shared<Vector>("c[A] = (mn|A) D[m][n]", np);
-        auto d = std::make_shared<Vector>("d[A] = Minv[A][B] C[B]", np);
-        double **Amnp = Amn->pointer();
-        double **Amip = Ami->pointer();
-        double **Aijp = Aij->pointer();
-        double **Bmnp = Bmn->pointer();
-        double **pTmn = Tmn->pointer();
-        double **pTempP = TempP->pointer();
-        double **pTmpPmn = TempPmn->pointer();
-        double *cp = c->pointer();
-        double *dp = d->pointer();
-
-        // This probably shouldn't be recomputed here; we already needed it to get the
-        // second derivative integrals.  One fine day, this should be refactored.
-        auto metric = std::make_shared<FittingMetric>(auxiliary_, true);            
-        metric->form_full_eig_inverse(options_.get_double("DF_FITTING_CONDITION"));
-        SharedMatrix PQ = metric->get_metric();
-        double** PQp = PQ->pointer();
-
-        // Same applies to these terms.  There are already hooks to compute c and d vectors, and store them on disk,
-        // so we should make better use of those intermediates between the second derivative integrals and these
-        // first derivative terms needed for the Fock matrix derivatives.
-        //
-        // The (A|mn) build writes disjoint aux-function columns per P, so it
-        // threads over P with per-thread engines without any reduction. The
-        // perturbation-batched metric and (A|mn)^x derivative loops below are
-        // threaded too, each thread scattering into a private copy of the batch
-        // that is reduced into dGmats afterward; max_a was shrunk above to keep
-        // those copies within the memory budget.
-        std::vector<std::shared_ptr<TwoBodyAOInt>> Amn_ints(nthreads);
-        Amn_ints[0] = std::shared_ptr<TwoBodyAOInt>(Pmnfactory->eri(2));
-        for (int t = 1; t < nthreads; ++t) Amn_ints[t] = std::shared_ptr<TwoBodyAOInt>(Amn_ints[0]->clone());
-#pragma omp parallel for schedule(dynamic) num_threads(nthreads)
-        for (int P = 0; P < nauxshell; ++P){
-            int thread = 0;
-#ifdef _OPENMP
-            thread = omp_get_thread_num();
-#endif
-            int nP = auxiliary_->shell(P).nfunction();
-            int oP = auxiliary_->shell(P).function_index();
-            for(int M = 0; M < nshell; ++M){
-                int nM = basisset_->shell(M).nfunction();
-                int oM = basisset_->shell(M).function_index();
-                for(int N = 0; N < nshell; ++N){
-                    int nN = basisset_->shell(N).nfunction();
-                    int oN = basisset_->shell(N).function_index();
-
-                    Amn_ints[thread]->compute_shell(P,0,M,N);
-                    const double* buffer = Amn_ints[thread]->buffers()[0];
-
-                    for (int p = oP; p < oP+nP; p++) {
-                        for (int m = oM; m < oM+nM; m++) {
-                            for (int n = oN; n < oN+nN; n++) {
-                                Amnp[p][m*nso+n] = (*buffer++);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // c[A] = (A|mn) D[m][n]
-        C_DGEMV('N', np, nso*(size_t)nso, 1.0, Amnp[0], nso*(size_t)nso, Dtp[0], 1, 0.0, cp, 1);
-        // d[A] = Minv[A][B] c[B]
-        //C_DGEMV('n', np, np, 2.0, PQp[0], np, cp, 1, 0.0, dp, 1);
-        C_DGEMV('n', np, np, 1.0, PQp[0], np, cp, 1, 0.0, dp, 1);
-
-        // B[B][m,n] = Minv[A][B] (A|mn)
-        C_DGEMM('n','n', np, nso*nso, np, 1.0, PQp[0], np, Amnp[0], nso*nso, 0.0, Bmnp[0], nso*nso);
-
-        // This intermediate is for K, so use D1 rather than Dt
-        // T[p][m,n] = B[p][r,n] D[m,r]
-#pragma omp parallel for
-        for(int p = 0; p < np; ++p)
-            C_DGEMM('t', 'n', nso, nso, nso, 1.0, D1p[0], nso, Bmnp[p], nso, 0.0, pTmn[p], nso);
-
-        // Per-thread integral engines, batch accumulators, and scratch for the
-        // threaded metric and (A|mn)^x derivative loops (see the restricted
-        // hessian_response for the layout).
-        std::vector<std::shared_ptr<TwoBodyAOInt>> PQ_ints(nthreads), Pmn_ints(nthreads);
-        PQ_ints[0] = std::shared_ptr<TwoBodyAOInt>(PQfactory->eri(2));
-        Pmn_ints[0] = std::shared_ptr<TwoBodyAOInt>(Pmnfactory->eri(2));
-        for (int t = 1; t < nthreads; ++t) {
-            PQ_ints[t] = std::shared_ptr<TwoBodyAOInt>(PQ_ints[0]->clone());
-            Pmn_ints[t] = std::shared_ptr<TwoBodyAOInt>(Pmn_ints[0]->clone());
-        }
-        std::vector<std::vector<SharedMatrix>> dG_thread(nthreads);
-        std::vector<std::vector<double**>> pdG_thread(nthreads, std::vector<double**>(3 * natom));
-        std::vector<SharedMatrix> TempP_thread(nthreads), TempPmn_thread(nthreads);
-        for (int t = 0; t < nthreads; ++t) {
-            for (size_t a = 0; a < max_a; ++a)
-                dG_thread[t].push_back(std::make_shared<Matrix>("G deriv thread", nso, nso));
-            TempP_thread[t] = std::make_shared<Matrix>("Temp[P] thread", 9, maxp);
-            TempPmn_thread[t] = std::make_shared<Matrix>("Temp[P][mn] thread", maxp, nso*nso);
-        }
-
-        for (int A = 0; A < 3 * natom; A+=max_a) {
-            int nA = (A + max_a >= 3 * natom ? 3 * natom - A : max_a);
-
-            // Keep track of which centers are loaded into memory, so we know when to skip
-            std::fill(pert_incore.begin(), pert_incore.end(), false);
-            std::fill(pdG.begin(), pdG.end(), (double**)nullptr);
-            for (int a = 0; a < nA; a++){
-                pert_incore[floor((A+a)/3.0)] = true;
-                pdG[A+a] = dGmats[a]->pointer();
-                dGmats[a]->zero();
-            }
-            // Map each thread's private accumulator copies onto the in-core
-            // perturbations and zero them for this batch.
-            for (int t = 0; t < nthreads; ++t) {
-                std::fill(pdG_thread[t].begin(), pdG_thread[t].end(), (double**)nullptr);
-                for (int a = 0; a < nA; a++){
-                    pdG_thread[t][A+a] = dG_thread[t][a]->pointer();
-                    dG_thread[t][a]->zero();
-                }
-            }
-
-#pragma omp parallel for schedule(dynamic) num_threads(nthreads)
-            for (int P = 0; P < nauxshell; ++P){
-                int thread = 0;
-#ifdef _OPENMP
-                thread = omp_get_thread_num();
-#endif
-                auto& pdG = pdG_thread[thread];
-                double** pTempP = TempP_thread[thread]->pointer();
-                double** pTmpPmn = TempPmn_thread[thread]->pointer();
-                int nP = auxiliary_->shell(P).nfunction();
-                int oP = auxiliary_->shell(P).function_index();
-                int Pcenter = auxiliary_->shell(P).ncenter();
-                int Pncart = auxiliary_->shell(P).ncartesian();
-                int Px = 3 * Pcenter + 0;
-                int Py = 3 * Pcenter + 1;
-                int Pz = 3 * Pcenter + 2;
-                for(int Q = 0; Q < nauxshell; ++Q){
-                    int nQ = auxiliary_->shell(Q).nfunction();
-                    int oQ = auxiliary_->shell(Q).function_index();
-                    int Qcenter = auxiliary_->shell(Q).ncenter();
-                    int Qncart = auxiliary_->shell(Q).ncartesian();
-                    int Qx = 3 * Qcenter + 0;
-                    int Qy = 3 * Qcenter + 1;
-                    int Qz = 3 * Qcenter + 2;
-
-                    if(!pert_incore[Pcenter] && !pert_incore[Qcenter])
-                        continue;
-
-                    PQ_ints[thread]->compute_shell_deriv1(P,0,Q,0);
-                    const auto& buffers = PQ_ints[thread]->buffers();
-                    const double* PxBuf = buffers[0];
-                    const double* PyBuf = buffers[1];
-                    const double* PzBuf = buffers[2];
-                    const double* QxBuf = buffers[3];
-                    const double* QyBuf = buffers[4];
-                    const double* QzBuf = buffers[5];
-
-                    if(pert_incore[Pcenter]){
-                        // J terms
-                        // Px
-                        C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(PxBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                        C_DGEMV('t', nP, nso*nso, -1.0, Bmnp[oP], nso*nso, pTempP[0], 1, 1.0, pdG[Px][0], 1);
-                        // Py
-                        C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(PyBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                        C_DGEMV('t', nP, nso*nso, -1.0, Bmnp[oP], nso*nso, pTempP[0], 1, 1.0, pdG[Py][0], 1);
-                        // Pz
-                        C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(PzBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                        C_DGEMV('t', nP, nso*nso, -1.0, Bmnp[oP], nso*nso, pTempP[0], 1, 1.0, pdG[Pz][0], 1);
-
-                        if (Kscale) {
-                            // K terms
-                            // Px
-                            C_DGEMM('n', 'n', nP, nso*nso, nQ, 1.0, const_cast<double*>(PxBuf), nQ, pTmn[oQ], nso*nso, 0.0, pTmpPmn[0], nso*nso);
-                            for(int p = 0; p < nP; ++p)
-                                C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p+oP], nso, pTmpPmn[p], nso, 1.0, pdG[Px][0], nso);
-                            // Py
-                            C_DGEMM('n', 'n', nP, nso*nso, nQ, 1.0, const_cast<double*>(PyBuf), nQ, pTmn[oQ], nso*nso, 0.0, pTmpPmn[0], nso*nso);
-                            for(int p = 0; p < nP; ++p)
-                                C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p+oP], nso, pTmpPmn[p], nso, 1.0, pdG[Py][0], nso);
-                            // Pz
-                            C_DGEMM('n', 'n', nP, nso*nso, nQ, 1.0, const_cast<double*>(PzBuf), nQ, pTmn[oQ], nso*nso, 0.0, pTmpPmn[0], nso*nso);
-                            for(int p = 0; p < nP; ++p)
-                                C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p+oP], nso, pTmpPmn[p], nso, 1.0, pdG[Pz][0], nso);
-                        }
-
-                    }
-                    if(pert_incore[Qcenter]){
-                        // J terms
-                        // Qx
-                        C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(QxBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                        C_DGEMV('t', nP, nso*nso, -1.0, Bmnp[oP], nso*nso, pTempP[0], 1, 1.0, pdG[Qx][0], 1);
-                        // Qy
-                        C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(QyBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                        C_DGEMV('t', nP, nso*nso, -1.0, Bmnp[oP], nso*nso, pTempP[0], 1, 1.0, pdG[Qy][0], 1);
-                        // Qz
-                        C_DGEMV('n', nP, nQ, 1.0, const_cast<double*>(QzBuf), nQ, &dp[oQ], 1, 0.0, pTempP[0], 1);
-                        C_DGEMV('t', nP, nso*nso, -1.0, Bmnp[oP], nso*nso, pTempP[0], 1, 1.0, pdG[Qz][0], 1);
-
-                        if (Kscale) {
-                            // K terms
-                            // Qx
-                            C_DGEMM('n', 'n', nP, nso*nso, nQ, 1.0, const_cast<double*>(QxBuf), nQ, pTmn[oQ], nso*nso, 0.0, pTmpPmn[0], nso*nso);
-                            for(int p = 0; p < nP; ++p)
-                                C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p+oP], nso, pTmpPmn[p], nso, 1.0, pdG[Qx][0], nso);
-                            // Qy
-                            C_DGEMM('n', 'n', nP, nso*nso, nQ, 1.0, const_cast<double*>(QyBuf), nQ, pTmn[oQ], nso*nso, 0.0, pTmpPmn[0], nso*nso);
-                            for(int p = 0; p < nP; ++p)
-                                C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p+oP], nso, pTmpPmn[p], nso, 1.0, pdG[Qy][0], nso);
-                            // Qz
-                            C_DGEMM('n', 'n', nP, nso*nso, nQ, 1.0, const_cast<double*>(QzBuf), nQ, pTmn[oQ], nso*nso, 0.0, pTmpPmn[0], nso*nso);
-                            for(int p = 0; p < nP; ++p)
-                                C_DGEMM('N', 'N', nso, nso, nso, Kscale, Bmnp[p+oP], nso, pTmpPmn[p], nso, 1.0, pdG[Qz][0], nso);
-                        }
-                    }
-
-                }
-            }
-
-
-#pragma omp parallel for schedule(dynamic) num_threads(nthreads)
-            for (int P = 0; P < nauxshell; ++P){
-                int thread = 0;
-#ifdef _OPENMP
-                thread = omp_get_thread_num();
-#endif
-                auto& pdG = pdG_thread[thread];
-                double** pTempP = TempP_thread[thread]->pointer();
-                int nP = auxiliary_->shell(P).nfunction();
-                int oP = auxiliary_->shell(P).function_index();
-                int Pcenter = auxiliary_->shell(P).ncenter();
-                int Pncart = auxiliary_->shell(P).ncartesian();
-                int Px = 3 * Pcenter + 0;
-                int Py = 3 * Pcenter + 1;
-                int Pz = 3 * Pcenter + 2;
-                for(int M = 0; M < nshell; ++M){
-                    int nM = basisset_->shell(M).nfunction();
-                    int oM = basisset_->shell(M).function_index();
-                    int Mcenter = basisset_->shell(M).ncenter();
-                    int Mncart = basisset_->shell(M).ncartesian();
-                    int mx = 3 * Mcenter + 0;
-                    int my = 3 * Mcenter + 1;
-                    int mz = 3 * Mcenter + 2;
-                    for(int N = 0; N < nshell; ++N){
-                        int nN = basisset_->shell(N).nfunction();
-                        int oN = basisset_->shell(N).function_index();
-                        int Ncenter = basisset_->shell(N).ncenter();
-                        int Nncart = basisset_->shell(N).ncartesian();
-                        int nx = 3 * Ncenter + 0;
-                        int ny = 3 * Ncenter + 1;
-                        int nz = 3 * Ncenter + 2;
-
-                        if(!pert_incore[Pcenter] &&
-                                !pert_incore[Mcenter] &&
-                                !pert_incore[Ncenter])
-                            continue;
-
-                        Pmn_ints[thread]->compute_shell_deriv1(P,0,M,N);
-                        const auto& buffers = Pmn_ints[thread]->buffers();
-                        const double* PxBuf = buffers[0];
-                        const double* PyBuf = buffers[1];
-                        const double* PzBuf = buffers[2];
-                        const double* mxBuf = buffers[3];
-                        const double* myBuf = buffers[4];
-                        const double* mzBuf = buffers[5];
-                        const double* nxBuf = buffers[6];
-                        const double* nyBuf = buffers[7];
-                        const double* nzBuf = buffers[8];
-
-                        /*
-                         * J terms have 2 contributions:
-                         *      F^x[m][n] <- (P|mn)^x d[P]
-                         * and
-                         *      F^x[r][s] <- D[m][n] (P|mn)^x B[P][r,s]
-                         * The second term factorizes into...
-                         * ... Temp[P] = D[m][n] (P|mn)^x ...
-                         * ... and then F^x[r][s] <- Temp[P] B[P][r,s]
-                         */
-
-                        for(int x = 0; x < 9; ++ x){
-                            size_t delta = 0L;
-                            for(int p = 0; p < nP; ++p){
-                                double val = 0.0;
-                                for(int m = oM; m < nM+oM; ++m){
-                                    for(int n = oN; n < nN+oN; ++n){
-                                        val += Dtp[m][n] * buffers[x][delta];
-                                        ++delta;
-                                    }
-                                }
-                                pTempP[x][p] = val;
-                            }
-                        }
-
-                        if(pert_incore[Pcenter]){
-                            // J Terms
-                            size_t delta = 0L;
-                            for(int p = oP; p < oP+nP; ++p){
-                                for(int m = oM; m < nM+oM; ++m){
-                                    for(int n = oN; n < nN+oN; ++n){
-                                        pdG[Px][m][n] += PxBuf[delta] * dp[p];
-                                        pdG[Py][m][n] += PyBuf[delta] * dp[p];
-                                        pdG[Pz][m][n] += PzBuf[delta] * dp[p];
-                                        ++delta;
-                                    }
-                                }
-                            }
-                            C_DGEMV('t', nP, nso*nso, 1.0, Bmnp[oP], nso*nso, pTempP[0], 1, 1.0, pdG[Px][0], 1);
-                            C_DGEMV('t', nP, nso*nso, 1.0, Bmnp[oP], nso*nso, pTempP[1], 1, 1.0, pdG[Py][0], 1);
-                            C_DGEMV('t', nP, nso*nso, 1.0, Bmnp[oP], nso*nso, pTempP[2], 1, 1.0, pdG[Pz][0], 1);
-                            // K Terms
-                            if (Kscale) {
-                                for(int p = 0; p < nP; ++p)
-                                    C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale, const_cast<double*>(&PxBuf[p*nM*nN]), nN, &pTmn[oP+p][oM*nso], nso, 1.0, pdG[Px][oN], nso);
-                                for(int p = 0; p < nP; ++p)
-                                    C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale, const_cast<double*>(&PyBuf[p*nM*nN]), nN, &pTmn[oP+p][oM*nso], nso, 1.0, pdG[Py][oN], nso);
-                                for(int p = 0; p < nP; ++p)
-                                    C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale, const_cast<double*>(&PzBuf[p*nM*nN]), nN, &pTmn[oP+p][oM*nso], nso, 1.0, pdG[Pz][oN], nso);
-                            }
-                        }
-                        if(pert_incore[Mcenter]){
-                            // J Terms
-                            size_t delta = 0L;
-                            for(int p = oP; p < oP+nP; ++p){
-                                for(int m = oM; m < nM+oM; ++m){
-                                    for(int n = oN; n < nN+oN; ++n){
-                                        pdG[mx][m][n] += mxBuf[delta] * dp[p];
-                                        pdG[my][m][n] += myBuf[delta] * dp[p];
-                                        pdG[mz][m][n] += mzBuf[delta] * dp[p];
-                                        ++delta;
-                                    }
-                                }
-                            }
-                            C_DGEMV('t', nP, nso*nso, 1.0, Bmnp[oP], nso*nso, pTempP[3], 1, 1.0, pdG[mx][0], 1);
-                            C_DGEMV('t', nP, nso*nso, 1.0, Bmnp[oP], nso*nso, pTempP[4], 1, 1.0, pdG[my][0], 1);
-                            C_DGEMV('t', nP, nso*nso, 1.0, Bmnp[oP], nso*nso, pTempP[5], 1, 1.0, pdG[mz][0], 1);
-                            // K Terms
-                            if (Kscale) {
-                                for(int p = 0; p < nP; ++p)
-                                    C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale, const_cast<double*>(&mxBuf[p*nM*nN]), nN, &pTmn[oP+p][oM*nso], nso, 1.0, pdG[mx][oN], nso);
-                                for(int p = 0; p < nP; ++p)
-                                    C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale, const_cast<double*>(&myBuf[p*nM*nN]), nN, &pTmn[oP+p][oM*nso], nso, 1.0, pdG[my][oN], nso);
-                                for(int p = 0; p < nP; ++p)
-                                    C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale, const_cast<double*>(&mzBuf[p*nM*nN]), nN, &pTmn[oP+p][oM*nso], nso, 1.0, pdG[mz][oN], nso);
-                            }
-                        }
-                        if(pert_incore[Ncenter]){
-                            // J Terms
-                            size_t delta = 0L;
-                            for(int p = oP; p < oP+nP; ++p){
-                                for(int m = oM; m < nM+oM; ++m){
-                                    for(int n = oN; n < nN+oN; ++n){
-                                        pdG[nx][m][n] += nxBuf[delta] * dp[p];
-                                        pdG[ny][m][n] += nyBuf[delta] * dp[p];
-                                        pdG[nz][m][n] += nzBuf[delta] * dp[p];
-                                        ++delta;
-                                    }
-                                }
-                            }
-                            C_DGEMV('t', nP, nso*nso, 1.0, Bmnp[oP], nso*nso, pTempP[6], 1, 1.0, pdG[nx][0], 1);
-                            C_DGEMV('t', nP, nso*nso, 1.0, Bmnp[oP], nso*nso, pTempP[7], 1, 1.0, pdG[ny][0], 1);
-                            C_DGEMV('t', nP, nso*nso, 1.0, Bmnp[oP], nso*nso, pTempP[8], 1, 1.0, pdG[nz][0], 1);
-                            // K Terms
-                            if (Kscale) {
-                                for(int p = 0; p < nP; ++p)
-                                    C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale, const_cast<double*>(&nxBuf[p*nM*nN]), nN, &pTmn[oP+p][oM*nso], nso, 1.0, pdG[nx][oN], nso);
-                                for(int p = 0; p < nP; ++p)
-                                    C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale, const_cast<double*>(&nyBuf[p*nM*nN]), nN, &pTmn[oP+p][oM*nso], nso, 1.0, pdG[ny][oN], nso);
-                                for(int p = 0; p < nP; ++p)
-                                    C_DGEMM('T', 'N', nN, nso, nM, -2 * Kscale, const_cast<double*>(&nzBuf[p*nM*nN]), nN, &pTmn[oP+p][oM*nso], nso, 1.0, pdG[nz][oN], nso);
-                            }
-                        }
-
-                    }
-                }
-            }
-
-            // Reduce the per-thread batch accumulators into the shared dGmats.
-            for (int a = 0; a < nA; ++a)
-                for (int t = 0; t < nthreads; ++t)
-                    dGmats[a]->add(dG_thread[t][a]);
-
-            for(int a = 0; a < nA; ++a){
-                // Symmetrize the derivative Fock contributions
-                SharedMatrix G = dGmats[a];
-                G->add(G->transpose());
-                Gpi->transform(C1, G, C1occ);
-                Gpi->scale(0.5);
-                psio_->write(PSIF_HESS,Gpi_str,(char*)pGpi[0], static_cast<size_t> (nmo) * nocc * sizeof(double),next_Gpi,&next_Gpi);
-            }
-        } // End loop over A batches
+        const DFDerivHelper helper(basisset_, get_basisset("DF_BASIS_SCF"), options_.get_double("DF_FITTING_CONDITION"),
+                                   Process::environment.get_n_threads());
+        const size_t npi = nmo * static_cast<size_t>(nocc);
+        helper.fock_derivatives(Dtp, {{C1p[0], static_cast<int>(nmo), nocc}}, Kscale, memory,
+                                [&](int, int pert, const double* G) {
+                                    next_Gpi = psio_get_address(PSIO_ZERO, pert * npi * sizeof(double));
+                                    psio_->write(PSIF_HESS, Gpi_str, (char*)G, npi * sizeof(double), next_Gpi, &next_Gpi);
+                                });
 
     }else{
         /*

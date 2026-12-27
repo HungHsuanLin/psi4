@@ -48,6 +48,7 @@
 #include "psi4/libpsi4util/process.h"
 
 #include <cstdlib>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -91,6 +92,220 @@ extern bool brianBuildingNLCGrid;
 #endif
 
 namespace psi {
+
+namespace {
+
+/// Adds the symmetric local matrices of the blocks of points to matrices over all basis functions, from many threads.
+/// Only lower triangles are touched, and rows are locked instead of single elements, which would cost as much time as
+/// the quadrature. Fill the upper triangles with copy_lower_to_upper() once every block has been added.
+class LowerTriangleAdder {
+    std::vector<std::mutex> row_locks_;
+
+   public:
+    explicit LowerTriangleAdder(size_t nbf) : row_locks_(nbf) {}
+
+    /// target += scale * local. The local to global map must be in ascending order.
+    void add(const std::vector<int>& function_map, double** local, double** target, double scale = 1.0) {
+        for (size_t ml = 0; ml < function_map.size(); ml++) {
+            const double* local_row = local[ml];
+            const int mg = function_map[ml];
+            double* target_row = target[mg];
+            std::lock_guard<std::mutex> lock(row_locks_[mg]);
+            for (size_t nl = 0; nl <= ml; nl++) {
+                target_row[function_map[nl]] += scale * local_row[nl];
+            }
+        }
+    }
+};
+
+/// The basis functions of a block of points, grouped by the atom on which they are centered
+struct BlockAtoms {
+    std::vector<int> atoms;   // Index of each atom in the molecule
+    std::vector<int> starts;  // First local function of each atom, and the number of local functions at the end
+
+    BlockAtoms(const BasisSet& primary, const std::vector<int>& function_map) {
+        for (size_t ml = 0; ml < function_map.size(); ml++) {
+            const int atom = primary.function_to_center(function_map[ml]);
+            if (atoms.empty() || atoms.back() != atom) {
+                atoms.push_back(atom);
+                starts.push_back(ml);
+            }
+        }
+        starts.push_back(function_map.size());
+    }
+    size_t size() const { return atoms.size(); }
+};
+
+/// The quantities at a block of points that the LDA nuclear derivatives need, for one (RKS) or two (UKS) spins
+struct LDABlock {
+    int nspin;
+    int npoints;
+    double** phi;
+    double** phi_x[3];
+    size_t coll_funcs;
+    // Densities over the local functions, with max_functions columns
+    double** D[2];
+    int max_functions;
+    // Weighted first derivatives of the functional, for each spin, and second derivatives, for each pair of spins.
+    // Points with negligible density are zeroed.
+    std::vector<double> wv[2];
+    std::vector<double> wvv[2][2];
+};
+
+/// Scratch space of one thread for the LDA nuclear derivatives
+struct LDAScratch {
+    SharedMatrix T[2];  // (phi D) for each spin
+    SharedMatrix U;     // More space of the same size
+    SharedMatrix M;     // (functions x functions)
+
+    LDAScratch(int nspin, int max_points, int max_functions) {
+        for (int s = 0; s < nspin; s++) T[s] = std::make_shared<Matrix>("T", max_points, max_functions);
+        U = std::make_shared<Matrix>("U", max_points, max_functions);
+        M = std::make_shared<Matrix>("M", max_functions, max_functions);
+    }
+};
+
+/// R[s](P, 3 * A + x) = sum_{m on A} (phi D_s)[P][m] phi_x[P][m], for the atoms A of a block of points. This is minus
+/// one half of the derivative of the density with respect to the coordinate x of atom A. Leaves (phi D_s) in scratch.
+std::vector<double> lda_density_derivatives(const LDABlock& b, const BlockAtoms& atoms, LDAScratch& scratch, int s) {
+    const int nlocal = atoms.starts.back();
+    const size_t ncoord = 3 * atoms.size();
+    double** Tp = scratch.T[s]->pointer();
+    C_DGEMM('N', 'N', b.npoints, nlocal, nlocal, 1.0, b.phi[0], b.coll_funcs, b.D[s][0], b.max_functions, 0.0, Tp[0],
+            b.max_functions);
+    std::vector<double> R(b.npoints * ncoord);
+    for (int P = 0; P < b.npoints; P++) {
+        for (size_t A = 0; A < atoms.size(); A++) {
+            const int start = atoms.starts[A];
+            const int nfunc = atoms.starts[A + 1] - start;
+            for (int x = 0; x < 3; x++) {
+                R[P * ncoord + 3 * A + x] = C_DDOT(nfunc, &Tp[P][start], 1, &b.phi_x[x][P][start], 1);
+            }
+        }
+    }
+    return R;
+}
+
+/// Contribution of a block of points to the derivatives of the LDA Fock matrices. Vx is ordered by atom, x/y/z, spin.
+void lda_fock_derivatives_block(const LDABlock& b, const BlockAtoms& atoms, const std::vector<int>& function_map,
+                                LDAScratch& scratch, LowerTriangleAdder& adder, std::vector<SharedMatrix>& Vx) {
+    const int nlocal = function_map.size();
+    const size_t ncoord = 3 * atoms.size();
+    std::vector<double> R[2];
+    for (int s = 0; s < b.nspin; s++) R[s] = lda_density_derivatives(b, atoms, scratch, s);
+
+    double** Up = scratch.U->pointer();
+    double** Mp = scratch.M->pointer();
+    for (size_t A = 0; A < atoms.size(); A++) {
+        const int start = atoms.starts[A];
+        const int nfunc = atoms.starts[A + 1] - start;
+        for (int x = 0; x < 3; x++) {
+            for (int s = 0; s < b.nspin; s++) {
+                //       /  | ∂^2 F           /    | ∂ F
+                // U <- -| ɸ | ----- ρ_x  -   | ɸ_x | ---
+                //       \  | ∂ ρ^2           \    | ∂ ρ
+                for (int P = 0; P < b.npoints; P++) {
+                    double coef = 0.0;
+                    for (int t = 0; t < b.nspin; t++) coef -= b.wvv[s][t][P] * R[t][P * ncoord + 3 * A + x];
+                    for (int nl = 0; nl < nlocal; nl++) Up[P][nl] = coef * b.phi[P][nl];
+                    C_DAXPY(nfunc, -b.wv[s][P], &b.phi_x[x][P][start], 1, &Up[P][start], 1);
+                }
+                // Vx <- U^T ɸ + ɸ^T U
+                C_DSYR2K('L', 'T', nlocal, b.npoints, 1.0, Up[0], b.max_functions, b.phi[0], b.coll_funcs, 0.0, Mp[0],
+                         b.max_functions);
+                adder.add(function_map, Mp, Vx[b.nspin * (3 * atoms.atoms[A] + x) + s]->pointer());
+            }
+        }
+    }
+}
+
+/// Contribution of a block of points to the explicit LDA Hessian.
+void lda_hessian_block(const LDABlock& b, const BlockAtoms& atoms, double*** phi_xx, LDAScratch& scratch, double** Hp) {
+    // Order of the second derivatives in phi_xx
+    static const int xy_pairs[6][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}};
+    const int nlocal = atoms.starts.back();
+    const size_t natom = atoms.size();
+    const size_t ncoord = 3 * natom;
+
+    std::vector<double> R[2];
+    for (int s = 0; s < b.nspin; s++) R[s] = lda_density_derivatives(b, atoms, scratch, s);
+
+    /*
+     *                        mn  ∂ F
+     *  H_mn <- 2 D_ab ɸ_a ɸ_b    ---
+     *                            ∂ ρ
+     */
+    std::vector<double> U(nlocal);
+    for (int P = 0; P < b.npoints; P++) {
+        std::fill(U.begin(), U.end(), 0.0);
+        for (int s = 0; s < b.nspin; s++) C_DAXPY(nlocal, b.wv[s][P], scratch.T[s]->pointer()[P], 1, U.data(), 1);
+        for (size_t A = 0; A < natom; A++) {
+            const int start = atoms.starts[A];
+            const int nfunc = atoms.starts[A + 1] - start;
+            const int A3 = 3 * atoms.atoms[A];
+            for (int xy = 0; xy < 6; xy++) {
+                const int x = xy_pairs[xy][0], y = xy_pairs[xy][1];
+                const double val = C_DDOT(nfunc, &U[start], 1, &phi_xx[xy][P][start], 1);
+                Hp[A3 + x][A3 + y] += val;
+                if (x != y) Hp[A3 + y][A3 + x] += val;
+            }
+        }
+    }
+
+    /*
+     *                        m             n  ∂^2 F
+     *  H_mn <- 4 D_ab ɸ_a ɸ_b  D_cd ɸ_c ɸ_d   ------
+     *                                         ∂ ρ^2
+     */
+    std::vector<double> W(b.npoints * ncoord), Hlocal(ncoord * ncoord, 0.0);
+    for (int s = 0; s < b.nspin; s++) {
+        for (int P = 0; P < b.npoints; P++) {
+            std::fill(&W[P * ncoord], &W[P * ncoord] + ncoord, 0.0);
+            for (int t = 0; t < b.nspin; t++) {
+                C_DAXPY(ncoord, b.wvv[s][t][P], &R[t][P * ncoord], 1, &W[P * ncoord], 1);
+            }
+        }
+        C_DGEMM('T', 'N', ncoord, ncoord, b.npoints, 1.0, W.data(), ncoord, R[s].data(), ncoord, 1.0, Hlocal.data(),
+                ncoord);
+    }
+    for (size_t i = 0; i < ncoord; i++) {
+        for (size_t j = 0; j < ncoord; j++) {
+            Hp[3 * atoms.atoms[i / 3] + i % 3][3 * atoms.atoms[j / 3] + j % 3] += Hlocal[i * ncoord + j];
+        }
+    }
+
+    /*
+     *                    m    n  ∂ F
+     *  H_mn <- 2 D_ab ɸ_a  ɸ_b   ---
+     *                            ∂ ρ
+     */
+    double** Up = scratch.U->pointer();
+    double** Mp = scratch.M->pointer();
+    for (int s = 0; s < b.nspin; s++) {
+        for (int xy = 0; xy < 6; xy++) {
+            const int x = xy_pairs[xy][0], y = xy_pairs[xy][1];
+            for (int P = 0; P < b.npoints; P++) {
+                for (int nl = 0; nl < nlocal; nl++) Up[P][nl] = b.wv[s][P] * b.phi_x[y][P][nl];
+            }
+            C_DGEMM('T', 'N', nlocal, nlocal, b.npoints, 1.0, b.phi_x[x][0], b.coll_funcs, Up[0], b.max_functions, 0.0,
+                    Mp[0], b.max_functions);
+            for (size_t A = 0; A < natom; A++) {
+                for (size_t B = 0; B < natom; B++) {
+                    double val = 0.0;
+                    for (int ml = atoms.starts[A]; ml < atoms.starts[A + 1]; ml++) {
+                        const int start = atoms.starts[B];
+                        val += C_DDOT(atoms.starts[B + 1] - start, &Mp[ml][start], 1, &b.D[s][ml][start], 1);
+                    }
+                    const int A3 = 3 * atoms.atoms[A], B3 = 3 * atoms.atoms[B];
+                    Hp[A3 + x][B3 + y] += val;
+                    if (x != y) Hp[B3 + y][A3 + x] += val;
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
 
 VBase::VBase(std::shared_ptr<SuperFunctional> functional, std::shared_ptr<BasisSet> primary, Options& options)
     : options_(options), primary_(primary), functional_(functional) {
@@ -926,6 +1141,8 @@ double VBase::vv10_nlc(SharedMatrix D, SharedMatrix ret) {
         V_local.push_back(std::make_shared<Matrix>("V Temp", max_functions, max_functions));
     }
 
+    LowerTriangleAdder adder(nbf_);
+
 // => Compute the kernel <=
 // -11.948063
 #pragma omp parallel for private(rank) schedule(guided) num_threads(num_threads_)
@@ -960,20 +1177,11 @@ double VBase::vv10_nlc(SharedMatrix D, SharedMatrix ret) {
         int nlocal = function_map.size();
         double** V2p = V_local[rank]->pointer();
 
-        for (int ml = 0; ml < nlocal; ml++) {
-            int mg = function_map[ml];
-            for (int nl = 0; nl < ml; nl++) {
-                int ng = function_map[nl];
-#pragma omp atomic update
-                Vp[mg][ng] += V2p[ml][nl];
-#pragma omp atomic update
-                Vp[ng][mg] += V2p[ml][nl];
-            }
-#pragma omp atomic update
-            Vp[mg][mg] += V2p[ml][ml];
-        }
+        adder.add(function_map, V2p, Vp);
         parallel_timer_off("VV10 Fock", rank);
     }
+
+    ret->copy_lower_to_upper();
 
     double vv10_e = std::accumulate(vv10_exc.begin(), vv10_exc.end(), 0.0);
     timer_off("V: VV10");
@@ -1159,6 +1367,8 @@ void SAP::compute_V(std::vector<SharedMatrix> ret) {
         nucZ[iatom] = primary_->molecule()->Z(iatom);
     }
 
+    LowerTriangleAdder adder(nbf_);
+
 // Traverse the blocks of points
 #pragma omp parallel for private(rank) schedule(guided) num_threads(num_threads_)
     for (size_t Q = 0; Q < grid_->blocks().size(); Q++) {
@@ -1220,20 +1430,11 @@ void SAP::compute_V(std::vector<SharedMatrix> ret) {
         const std::vector<int>& function_map = block->functions_local_to_global();
         int nlocal = function_map.size();
 
-        for (int ml = 0; ml < nlocal; ml++) {
-            int mg = function_map[ml];
-            for (int nl = 0; nl < ml; nl++) {
-                int ng = function_map[nl];
-#pragma omp atomic update
-                Vp[mg][ng] += V2p[ml][nl];
-#pragma omp atomic update
-                Vp[ng][mg] += V2p[ml][nl];
-            }
-#pragma omp atomic update
-            Vp[mg][mg] += V2p[ml][ml];
-        }
+        adder.add(function_map, V2p, Vp);
         parallel_timer_off("V_xc", rank);
     }
+
+    V_AO->copy_lower_to_upper();
 
     // Set the result
     if (AO2USO_) {
@@ -1330,6 +1531,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
     std::vector<double> rhoazq(num_threads_);
 
 // VV10 kernel data if requested
+    LowerTriangleAdder adder(nbf_);
 
     // => Compute V <=
 // Traverse the blocks of points
@@ -1378,20 +1580,11 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         const auto& function_map = block->functions_local_to_global();
         int nlocal = function_map.size();
 
-        for (int ml = 0; ml < nlocal; ml++) {
-            int mg = function_map[ml];
-            for (int nl = 0; nl < ml; nl++) {
-                int ng = function_map[nl];
-#pragma omp atomic update
-                Vp[mg][ng] += V2p[ml][nl];
-#pragma omp atomic update
-                Vp[ng][mg] += V2p[ml][nl];
-            }
-#pragma omp atomic update
-            Vp[mg][mg] += V2p[ml][ml];
-        }
+        adder.add(function_map, V2p, Vp);
         parallel_timer_off("V_xc", rank);
     }
+
+    V_AO->copy_lower_to_upper();
 
     // Do we need VV10?
     double vv10_e = 0.0;
@@ -1459,6 +1652,7 @@ std::vector<SharedMatrix> RV::compute_fock_derivatives() {
         throw PSIEXCEPTION("DFT Hessian: RKS does not support GGAs or MGGAs yet");
     }
 
+    int old_deriv = point_workers_[0]->deriv();
     int old_func_deriv = functional_->deriv();
 
     // How many functions are there (for lda in Vtemp, T)
@@ -1471,20 +1665,14 @@ std::vector<SharedMatrix> RV::compute_fock_derivatives() {
         point_workers_[i]->set_deriv(1);
     }
 
-    // Per [R]ank quantities
-    std::vector<std::shared_ptr<Vector>> R_rho_x, R_rho_y, R_rho_z;
-    std::vector<SharedMatrix> R_Vx_local;
+    // Per thread quantities
+    std::vector<LDAScratch> scratch;
     for (size_t i = 0; i < num_threads_; i++) {
-        R_Vx_local.push_back(std::make_shared<Matrix>("Vx Temp", max_functions, max_functions));
-
+        scratch.emplace_back(1, max_points, max_functions);
         functional_workers_[i]->set_deriv(2);
         functional_workers_[i]->allocate();
     }
-    // Output quantities
-    std::vector<SharedMatrix> Vx_AO;
-    for (size_t i = 0; i < 3*natoms; i++) {
-        Vx_AO.push_back(std::make_shared<Matrix>("Vx AO Temp", nbf_, nbf_));
-    }
+    LowerTriangleAdder adder(nbf_);
 
 // Traverse the blocks of points
 #pragma omp parallel for private(rank) schedule(guided) num_threads(num_threads_)
@@ -1497,17 +1685,11 @@ std::vector<SharedMatrix> RV::compute_fock_derivatives() {
         // => Setup <= //
         std::shared_ptr<SuperFunctional> fworker = functional_workers_[rank];
         std::shared_ptr<PointFunctions> pworker = point_workers_[rank];
-        double **Vx_localp = R_Vx_local[rank]->pointer();
-
-        // => Compute blocks <= //
-        double** Tp = pworker->scratch()[0]->pointer();
 
         std::shared_ptr<BlockOPoints> block = grid_->blocks()[Q];
         int npoints = block->npoints();
         double* w = block->w();
         const std::vector<int>& function_map = block->functions_local_to_global();
-        double** Dp = pworker->D_scratch()[0]->pointer();
-        int nlocal = function_map.size();
 
         // Compute Rho, Phi, etc
         parallel_timer_on("Properties", rank);
@@ -1520,154 +1702,42 @@ std::vector<SharedMatrix> RV::compute_fock_derivatives() {
         auto& vals = fworker->compute_functional(pworker->point_values(), npoints);
         parallel_timer_off("Functional", rank);
 
-        // => Grab quantities <= //
-        // LDA
-        auto phi = pworker->basis_value("PHI")->pointer();
-        auto phi_x = pworker->basis_value("PHI_X")->pointer();
-        auto phi_y = pworker->basis_value("PHI_Y")->pointer();
-        auto phi_z = pworker->basis_value("PHI_Z")->pointer();
+        LDABlock lda;
+        lda.nspin = 1;
+        lda.npoints = npoints;
+        lda.phi = pworker->basis_value("PHI")->pointer();
+        lda.phi_x[0] = pworker->basis_value("PHI_X")->pointer();
+        lda.phi_x[1] = pworker->basis_value("PHI_Y")->pointer();
+        lda.phi_x[2] = pworker->basis_value("PHI_Z")->pointer();
+        lda.coll_funcs = pworker->basis_value("PHI")->ncol();
+        lda.max_functions = max_functions;
         auto rho_a = pworker->point_value("RHO_A")->pointer();
         auto v_rho_a = vals["V_RHO_A"]->pointer();
         auto v_rho_aa = vals["V_RHO_A_RHO_A"]->pointer();
+        lda.D[0] = pworker->D_scratch()[0]->pointer();
+        lda.wv[0].assign(npoints, 0.0);
+        lda.wvv[0][0].assign(npoints, 0.0);
         for (int P = 0; P < npoints; P++) {
-            if (std::fabs(rho_a[P]) < v2_rho_cutoff_) {
-                v_rho_a[P] = 0.0;
-                v_rho_aa[P] = 0.0;
-            }
+            if (std::fabs(rho_a[P]) < v2_rho_cutoff_) continue;
+            lda.wv[0][P] = 0.5 * w[P] * v_rho_a[P];
+            lda.wvv[0][0][P] = w[P] * v_rho_aa[P];
         }
-        size_t coll_funcs = pworker->basis_value("PHI")->ncol();
-        for(int atom = 0; atom < primary_->molecule()->natom(); ++atom){
-            // Find first and last basis functions on this atom, from the subset of bfs being handled by this block of points
-            auto first_func_iter = std::find_if(function_map.begin(), function_map.end(), [&](int i) {return primary_->function_to_center(i) == atom;});
-            if(first_func_iter == function_map.end()) continue;
-            auto last_func_riter = std::find_if(function_map.rbegin(), function_map.rend(), [&](int i) {return primary_->function_to_center(i) == atom;});
-            if(last_func_riter == function_map.rend()) continue;
-            auto last_func_iter = last_func_riter.base(); // convert to forward iterator
 
-            int first_func_addr = std::distance(function_map.begin(), first_func_iter);
-            int nfuncs = std::distance(first_func_iter, last_func_iter);
+        BlockAtoms atoms(*primary_, function_map);
+        parallel_timer_on("V_XCd", rank);
+        lda_fock_derivatives_block(lda, atoms, function_map, scratch[rank], adder, Vx);
+        parallel_timer_off("V_XCd", rank);
+    }
 
-            /*
-             * X derivatives
-             */
-            // T = ɸ D, remembering that only the bfs centered on the current atom of interest contribute to the derivative
-            C_DGEMM('N', 'N', npoints, nfuncs, nlocal, 1.0, phi[0], coll_funcs, &Dp[0][first_func_addr], max_functions, 0.0, Tp[0], max_functions);
-            for (int P = 0; P < npoints; P++) {
-                // ρ_x  = T ɸ_x^t
-                double rho_xP = C_DDOT(nfuncs, Tp[P], 1, &phi_x[P][first_func_addr], 1);
-                // Now redefine the intermediate T:
-                //
-                //       /  | ∂^2 F
-                // T <- | ɸ | ----- ρ_x
-                //       \  | ∂ ρ^2
-                std::fill(Tp[P], Tp[P] + nlocal, 0);
-                C_DAXPY(nlocal, -v_rho_aa[P] * w[P] * rho_xP, phi[P], 1, Tp[P], 1);
-                //
-                //       /    | ∂ F
-                // T <- | ɸ_x | ---
-                //       \    | ∂ ρ
-                C_DAXPY(nfuncs, -0.5 * v_rho_a[P] * w[P], &phi_x[P][first_func_addr], 1, &Tp[P][first_func_addr], 1);
-            }
-            //         |  \
-            // Vx <- T | ɸ |
-            //         |  /
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], max_functions, phi[0], coll_funcs, 0.0, Vx_localp[0], max_functions);
-            // => Accumulate the result <= //
-            double **Vxp = Vx[3*atom + 0]->pointer();
-            for (int ml = 0; ml < nlocal; ml++) {
-                int mg = function_map[ml];
-                for (int nl = 0; nl < nlocal; nl++) {
-                    int ng = function_map[nl];
-                    double result = Vx_localp[ml][nl] + Vx_localp[nl][ml];
-#pragma omp atomic update
-                     Vxp[mg][ng] += result;
-#pragma omp atomic update
-                     Vxp[ng][mg] += result;
-                }
-            }
-
-            /*
-             * Y derivatives
-             */
-            // T = ɸ D, remembering that only the bfs centered on the current atom of interest contribute to the derivative
-            C_DGEMM('N', 'N', npoints, nfuncs, nlocal, 1.0, phi[0], coll_funcs, &Dp[0][first_func_addr], max_functions, 0.0, Tp[0], max_functions);
-            for (int P = 0; P < npoints; P++) {
-                // ρ_y  = T ɸ_y^t
-                double rho_yP = C_DDOT(nfuncs, Tp[P], 1, &phi_y[P][first_func_addr], 1);
-                // Now redefine the intermediate T:
-                //
-                //       /  | ∂^2 F
-                // T <- | ɸ | ----- ρ_y
-                //       \  | ∂ ρ^2
-                std::fill(Tp[P], Tp[P] + nlocal, 0);
-                C_DAXPY(nlocal, -v_rho_aa[P] * w[P] * rho_yP, phi[P], 1, Tp[P], 1);
-                //
-                //       /    | ∂ F
-                // T <- | ɸ_y | ---
-                //       \    | ∂ ρ
-                C_DAXPY(nfuncs, -0.5*v_rho_a[P] * w[P], &phi_y[P][first_func_addr], 1, &Tp[P][first_func_addr], 1);
-            }
-            //         |  \
-            // Vx <- T | ɸ |
-            //         |  /
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], max_functions, phi[0], coll_funcs, 0.0, Vx_localp[0], max_functions);
-            // => Accumulate the result <= //
-            double **Vyp = Vx[3*atom + 1]->pointer();
-            for (int ml = 0; ml < nlocal; ml++) {
-                int mg = function_map[ml];
-                for (int nl = 0; nl < nlocal; nl++) {
-                    int ng = function_map[nl];
-                    double result = Vx_localp[ml][nl] + Vx_localp[nl][ml];
-#pragma omp atomic update
-                     Vyp[mg][ng] += result;
-#pragma omp atomic update
-                     Vyp[ng][mg] += result;
-                }
-            }
-
-            /*
-             * Z derivatives
-             */
-            // T = ɸ D, remembering that only the bfs centered on the current atom of interest contribute to the derivative
-            C_DGEMM('N', 'N', npoints, nfuncs, nlocal, 1.0, phi[0], coll_funcs, &Dp[0][first_func_addr], max_functions, 0.0, Tp[0], max_functions);
-            for (int P = 0; P < npoints; P++) {
-                // ρ_z  = T ɸ_z^t
-                double rho_zP = C_DDOT(nfuncs, Tp[P], 1, &phi_z[P][first_func_addr], 1);
-                // Now redefine the intermediate T:
-                //
-                //       /  | ∂^2 F
-                // T <- | ɸ | ----- ρ_z
-                //       \  | ∂ ρ^2
-                std::fill(Tp[P], Tp[P] + nlocal, 0);
-                C_DAXPY(nlocal, -v_rho_aa[P] * w[P] * rho_zP, phi[P], 1, Tp[P], 1);
-                //
-                //       /    | ∂ F
-                // T <- | ɸ_z | ---
-                //       \    | ∂ ρ
-                C_DAXPY(nfuncs, -0.5*v_rho_a[P] * w[P], &phi_z[P][first_func_addr], 1, &Tp[P][first_func_addr], 1);
-            }
-            //         |  \
-            // Vx <- T | ɸ |
-            //         |  /
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], max_functions, phi[0], coll_funcs, 0.0, Vx_localp[0], max_functions);
-            // => Accumulate the result <= //
-            double **Vzp = Vx[3*atom + 2]->pointer();
-            for (int ml = 0; ml < nlocal; ml++) {
-                int mg = function_map[ml];
-                for (int nl = 0; nl < nlocal; nl++) {
-                    int ng = function_map[nl];
-                    double result = Vx_localp[ml][nl] + Vx_localp[nl][ml];
-#pragma omp atomic update
-                     Vzp[mg][ng] += result;
-#pragma omp atomic update
-                     Vzp[ng][mg] += result;
-                }
-            }
-        }
+    // The adder skips the upper triangles, and each block only added half of its contribution
+    for (auto& V : Vx) {
+        V->copy_lower_to_upper();
+        V->scale(2.0);
     }
 
     // Reset the workers
     for (size_t i = 0; i < num_threads_; i++) {
+        point_workers_[i]->set_deriv(old_deriv);
         functional_workers_[i]->set_deriv(old_func_deriv);
         functional_workers_[i]->allocate();
     }
@@ -1749,6 +1819,7 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
     for (size_t i = 0; i < Dx.size(); i++) {
         Vx_AO.push_back(std::make_shared<Matrix>("Vx AO Temp", nbf_, nbf_));
     }
+    LowerTriangleAdder adder(nbf_);
 
     // => Compute Vx <=
     // Remember that this function computes the α block of the output, divided by 2.
@@ -1776,7 +1847,7 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
 
         // ==> Compute rho, gamma, etc. for block <==
         parallel_timer_on("Properties", rank);
-        pworker->compute_points(block);
+        pworker->compute_points(block, false);
         parallel_timer_off("Properties", rank);
 
         // ==> Compute functional values for block <==
@@ -1823,12 +1894,12 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
         for (size_t dindex = 0; dindex < Dx_vec.size(); dindex++) {
             auto Dxp = Dx_vec[dindex]->pointer();
 
-            // ===> Build Rotated Densities <=== //
+            // ===> Build Rotated Densities, plus their transposes <=== //
             for (int ml = 0; ml < nlocal; ml++) {
                 int mg = function_map[ml];
                 for (int nl = 0; nl < nlocal; nl++) {
                     int ng = function_map[nl];
-                    Dx_localp[ml][nl] = Dxp[mg][ng];
+                    Dx_localp[ml][nl] = Dxp[mg][ng] + Dxp[ng][mg];
                 }
             }
 
@@ -1837,8 +1908,6 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
             // T := einsum("pm, mn -> pn", φ, add_trans(Dk, (1, 0, 2)))
             parallel_timer_on("Derivative Properties", rank);
             C_DGEMM('N', 'N', npoints, nlocal, nlocal, 1.0, phi[0], coll_funcs, Dx_localp[0], max_functions, 0.0, Tp[0],
-                    max_functions);
-            C_DGEMM('N', 'T', npoints, nlocal, nlocal, 1.0, phi[0], coll_funcs, Dx_localp[0], max_functions, 1.0, Tp[0],
                     max_functions);
 
             // ρk = einsum("mn, pm, pn -> pσ", Dk, φ, φ)
@@ -1922,34 +1991,18 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
                 }
             }
 
-            // ===> Contract Ta and Tb aginst φ, replacing a point index with  an AO index <===
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi[0], coll_funcs, Tp[0], max_functions, 0.0, Vx_localp[0],
-                    max_functions);
-
-            // ===> Add the adjoint to complete the LDA and GGA contributions  <===
-            for (int m = 0; m < nlocal; m++) {
-                for (int n = 0; n <= m; n++) {
-                    Vx_localp[m][n] = Vx_localp[n][m] = Vx_localp[m][n] + Vx_localp[n][m];
-                }
-            }
+            // ===> Contract T against φ, replacing a point index with an AO index, and add the adjoint <===
+            C_DSYR2K('L', 'T', nlocal, npoints, 1.0, phi[0], coll_funcs, Tp[0], max_functions, 0.0, Vx_localp[0],
+                     max_functions);
 
             // => Unpacking <= //
             auto Vxp = Vx_AO[dindex]->pointer();
-            for (int ml = 0; ml < nlocal; ml++) {
-                int mg = function_map[ml];
-                for (int nl = 0; nl < ml; nl++) {
-                    int ng = function_map[nl];
-#pragma omp atomic update
-                    Vxp[mg][ng] += Vx_localp[ml][nl];
-#pragma omp atomic update
-                    Vxp[ng][mg] += Vx_localp[ml][nl];
-                }
-#pragma omp atomic update
-                Vxp[mg][mg] += Vx_localp[ml][ml];
-            }
+            adder.add(function_map, Vx_localp, Vxp);
             parallel_timer_off("V_XCd", rank);
         }
     }
+
+    for (auto& V : Vx_AO) V->copy_lower_to_upper();
 
     // Set the result
     for (size_t i = 0; i < Dx.size(); i++) {
@@ -2108,7 +2161,6 @@ SharedMatrix RV::compute_hessian() {
     // ==> Build the target Hessian Matrix <==
     int natom = primary_->molecule()->natom();
     auto H = std::make_shared<Matrix>("XC Hessian", 3 * natom, 3 * natom);
-    auto Hp = H->pointer();
 
     // ==> Thread info <==
     int rank = 0;
@@ -2133,267 +2185,78 @@ SharedMatrix RV::compute_hessian() {
     }
 
     // ==> Per thread temporaries <==
-    std::vector<SharedMatrix> V_local;
-    std::vector<std::shared_ptr<Vector>> Q_temp;
+    std::vector<LDAScratch> scratch;
+    std::vector<SharedMatrix> H_local;
     for (size_t i = 0; i < num_threads_; i++) {
-        V_local.push_back(std::make_shared<Matrix>("V Temp", max_functions, max_functions));
-        Q_temp.push_back(std::make_shared<Vector>("Quadrature Tempt", max_points));
+        scratch.emplace_back(1, max_points, max_functions);
+        H_local.push_back(H->clone());
     }
 
-    auto QT = std::make_shared<Vector>("Quadrature Temp", max_points);
     const auto& blocks = grid_->blocks();
 
     // => Master Loop <=
+#pragma omp parallel for private(rank) schedule(guided) num_threads(num_threads_)
     for (size_t Q = 0; Q < blocks.size(); Q++) {
         // ==> Get thread info <==
 #ifdef _OPENMP
         rank = omp_get_thread_num();
 #endif
 
-        // ==> Setup workers and scratch
+        // ==> Setup workers <==
         auto fworker = functional_workers_[rank];
         auto pworker = point_workers_[rank];
-        auto V2p = V_local[rank]->pointer();
-        auto Dp = pworker->D_scratch()[0]->pointer();
-        auto tmpHXX = pworker->D_scratch()[0]->clone();
-        auto tmpHXY = pworker->D_scratch()[0]->clone();
-        auto tmpHXZ = pworker->D_scratch()[0]->clone();
-        auto tmpHYX = pworker->D_scratch()[0]->clone();
-        auto tmpHYY = pworker->D_scratch()[0]->clone();
-        auto tmpHYZ = pworker->D_scratch()[0]->clone();
-        auto tmpHZX = pworker->D_scratch()[0]->clone();
-        auto tmpHZY = pworker->D_scratch()[0]->clone();
-        auto tmpHZZ = pworker->D_scratch()[0]->clone();
-        auto pHXX = tmpHXX->pointer();
-        auto pHXY = tmpHXY->pointer();
-        auto pHXZ = tmpHXZ->pointer();
-        auto pHYX = tmpHYX->pointer();
-        auto pHYY = tmpHYY->pointer();
-        auto pHYZ = tmpHYZ->pointer();
-        auto pHZX = tmpHZX->pointer();
-        auto pHZY = tmpHZY->pointer();
-        auto pHZZ = tmpHZZ->pointer();
-
-        // Scratch
-        auto Tp = pworker->scratch()[0]->pointer();
-        auto U_local(pworker->scratch()[0]->clone());
-        auto Up = U_local->pointer();
-
-        // TODO: these need to be threaded eventually, to fit in with the new infrastructure
-        // Directional Temps
-        auto Tx(U_local->clone());
-        auto Ty(U_local->clone());
-        auto Tz(U_local->clone());
-        auto pTx2 = Tx->pointer();
-        auto pTy2 = Ty->pointer();
-        auto pTz2 = Tz->pointer();
 
         auto block = blocks[Q];
         int npoints = block->npoints();
-        auto x = block->x();
-        auto y = block->y();
-        auto z = block->z();
         auto w = block->w();
         const auto& function_map = block->functions_local_to_global();
-        int nlocal = function_map.size();
 
         // ==> Compute values at points <==
+        parallel_timer_on("Properties", rank);
         pworker->compute_points(block);
-        auto& vals = fworker->compute_functional(pworker->point_values(), npoints);
+        parallel_timer_off("Properties", rank);
 
-        auto phi = pworker->basis_value("PHI")->pointer();
-        auto phi_x = pworker->basis_value("PHI_X")->pointer();
-        auto phi_y = pworker->basis_value("PHI_Y")->pointer();
-        auto phi_z = pworker->basis_value("PHI_Z")->pointer();
-        auto phi_xx = pworker->basis_value("PHI_XX")->pointer();
-        auto phi_xy = pworker->basis_value("PHI_XY")->pointer();
-        auto phi_xz = pworker->basis_value("PHI_XZ")->pointer();
-        auto phi_yy = pworker->basis_value("PHI_YY")->pointer();
-        auto phi_yz = pworker->basis_value("PHI_YZ")->pointer();
-        auto phi_zz = pworker->basis_value("PHI_ZZ")->pointer();
+        parallel_timer_on("Functional", rank);
+        auto& vals = fworker->compute_functional(pworker->point_values(), npoints);
+        parallel_timer_off("Functional", rank);
+
+        // ==> LSDA Contribution <== //
+        LDABlock lda;
+        lda.nspin = 1;
+        lda.npoints = npoints;
+        lda.phi = pworker->basis_value("PHI")->pointer();
+        lda.phi_x[0] = pworker->basis_value("PHI_X")->pointer();
+        lda.phi_x[1] = pworker->basis_value("PHI_Y")->pointer();
+        lda.phi_x[2] = pworker->basis_value("PHI_Z")->pointer();
+        lda.coll_funcs = pworker->basis_value("PHI")->ncol();
+        lda.max_functions = max_functions;
         auto rho_a = pworker->point_value("RHO_A")->pointer();
         auto v_rho_a = vals["V_RHO_A"]->pointer();
         auto v_rho_aa = vals["V_RHO_A_RHO_A"]->pointer();
-        size_t coll_funcs = pworker->basis_value("PHI")->ncol();
-
-        // ==> LSDA Contribution <== //
-
-        for (int ml = 0; ml < nlocal; ml++) {
-            std::fill(pHXX[ml], pHXX[ml] + nlocal, 0);
-            std::fill(pHXY[ml], pHXY[ml] + nlocal, 0);
-            std::fill(pHXZ[ml], pHXZ[ml] + nlocal, 0);
-            std::fill(pHYX[ml], pHYX[ml] + nlocal, 0);
-            std::fill(pHYY[ml], pHYY[ml] + nlocal, 0);
-            std::fill(pHYZ[ml], pHYZ[ml] + nlocal, 0);
-            std::fill(pHZX[ml], pHZX[ml] + nlocal, 0);
-            std::fill(pHZY[ml], pHZY[ml] + nlocal, 0);
-            std::fill(pHZZ[ml], pHZZ[ml] + nlocal, 0);
-        }
-
-        /*
-         *                        mn  ∂ F
-         *  H_mn <- 2 D_ab ɸ_a ɸ_b    ---
-         *                            ∂ ρ
-         */
-        // T = ɸ D
-        C_DGEMM('N', 'N', npoints, nlocal, nlocal, 1.0, phi[0], coll_funcs, Dp[0], max_functions, 0.0, Tp[0],
-                max_functions);
+        lda.D[0] = pworker->D_scratch()[0]->pointer();
+        lda.wv[0].assign(npoints, 0.0);
+        lda.wvv[0][0].assign(npoints, 0.0);
+        // The prefactors account for occupancy in each density, and for the factor of two that is applied at the end
         for (int P = 0; P < npoints; P++) {
-            std::fill(Up[P], Up[P] + nlocal, 0.0);
-            if (std::fabs(rho_a[P]) > v2_rho_cutoff_) {
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_a[P], Tp[P], 1, Up[P], 1);
-            }
-        }
-        for (int ml = 0; ml < nlocal; ml++) {
-            int A = primary_->function_to_center(function_map[ml]);
-            double Txx = C_DDOT(npoints, &Up[0][ml], max_functions, &phi_xx[0][ml], coll_funcs);
-            double Txy = C_DDOT(npoints, &Up[0][ml], max_functions, &phi_xy[0][ml], coll_funcs);
-            double Txz = C_DDOT(npoints, &Up[0][ml], max_functions, &phi_xz[0][ml], coll_funcs);
-            double Tyy = C_DDOT(npoints, &Up[0][ml], max_functions, &phi_yy[0][ml], coll_funcs);
-            double Tyz = C_DDOT(npoints, &Up[0][ml], max_functions, &phi_yz[0][ml], coll_funcs);
-            double Tzz = C_DDOT(npoints, &Up[0][ml], max_functions, &phi_zz[0][ml], coll_funcs);
-            Hp[3 * A + 0][3 * A + 0] += Txx;
-            Hp[3 * A + 0][3 * A + 1] += Txy;
-            Hp[3 * A + 0][3 * A + 2] += Txz;
-            Hp[3 * A + 1][3 * A + 0] += Txy;
-            Hp[3 * A + 1][3 * A + 1] += Tyy;
-            Hp[3 * A + 1][3 * A + 2] += Tyz;
-            Hp[3 * A + 2][3 * A + 0] += Txz;
-            Hp[3 * A + 2][3 * A + 1] += Tyz;
-            Hp[3 * A + 2][3 * A + 2] += Tzz;
+            if (std::fabs(rho_a[P]) < v2_rho_cutoff_) continue;
+            lda.wv[0][P] = 2.0 * w[P] * v_rho_a[P];
+            lda.wvv[0][0][P] = 8.0 * w[P] * v_rho_aa[P];
         }
 
-        /*
-         *                        m             n  ∂^2 F
-         *  H_mn <- 4 D_ab ɸ_a ɸ_b  D_cd ɸ_c ɸ_d   ------
-         *                                         ∂ ρ^2
-         *  RHF prefactor gets multiplied by 4 to account for occupancy in both densities.
-         *  A factor of two is applied at the end, so just double this contribution.
-         */
+        double** phi_xx[6];
+        phi_xx[0] = pworker->basis_value("PHI_XX")->pointer();
+        phi_xx[1] = pworker->basis_value("PHI_XY")->pointer();
+        phi_xx[2] = pworker->basis_value("PHI_XZ")->pointer();
+        phi_xx[3] = pworker->basis_value("PHI_YY")->pointer();
+        phi_xx[4] = pworker->basis_value("PHI_YZ")->pointer();
+        phi_xx[5] = pworker->basis_value("PHI_ZZ")->pointer();
 
-        for (int P = 0; P < npoints; P++) {
-            std::fill(Up[P], Up[P] + nlocal, 0.0);
-            if (std::fabs(rho_a[P]) > v2_rho_cutoff_) {
-                C_DAXPY(nlocal, 8.0 * w[P] * v_rho_aa[P], Tp[P], 1, Up[P], 1);
-            }
-        }
-        for (int P = 0; P < npoints; P++) {
-            for (int ml = 0; ml < nlocal; ml++) {
-                pTx2[P][ml] = Tp[P][ml] * phi_x[P][ml];
-                pTy2[P][ml] = Tp[P][ml] * phi_y[P][ml];
-                pTz2[P][ml] = Tp[P][ml] * phi_z[P][ml];
-            }
-        }
-
-        // x derivatives
-        for (int P = 0; P < npoints; P++) {
-            for (int ml = 0; ml < nlocal; ml++) {
-                Tp[P][ml] = Up[P][ml] * phi_x[P][ml];
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], coll_funcs, pTx2[0], max_functions, 1.0, pHXX[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], coll_funcs, pTy2[0], max_functions, 1.0, pHXY[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], coll_funcs, pTz2[0], max_functions, 1.0, pHXZ[0], max_functions);
-
-        // y derivatives
-        for (int P = 0; P < npoints; P++) {
-            for (int ml = 0; ml < nlocal; ml++) {
-                Tp[P][ml] = Up[P][ml] * phi_y[P][ml];
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], coll_funcs, pTx2[0], max_functions, 1.0, pHYX[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], coll_funcs, pTy2[0], max_functions, 1.0, pHYY[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], coll_funcs, pTz2[0], max_functions, 1.0, pHYZ[0], max_functions);
-
-        // z derivatives
-        for (int P = 0; P < npoints; P++) {
-            for (int ml = 0; ml < nlocal; ml++) {
-                Tp[P][ml] = Up[P][ml] * phi_z[P][ml];
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], coll_funcs, pTx2[0], max_functions, 1.0, pHZX[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], coll_funcs, pTy2[0], max_functions, 1.0, pHZY[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tp[0], coll_funcs, pTz2[0], max_functions, 1.0, pHZZ[0], max_functions);
-
-        /*
-         *                    m    n  ∂ F
-         *  H_mn <- 2 D_ab ɸ_a  ɸ_b   ---
-         *                            ∂ ρ
-         */
-        // x derivatives
-        for (int P = 0; P < npoints; P++) {
-            std::fill(Up[P], Up[P] + nlocal, 0.0);
-            if (std::fabs(rho_a[P]) > v2_rho_cutoff_) {
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_a[P], phi_x[P], 1, Up[P], 1);
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_x[0], coll_funcs, Up[0], max_functions, 0.0, pTx2[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_y[0], coll_funcs, Up[0], max_functions, 0.0, pTy2[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_z[0], coll_funcs, Up[0], max_functions, 0.0, pTz2[0], max_functions);
-        for (int ml = 0; ml < nlocal; ml++) {
-            for (int nl = 0; nl < nlocal; nl++) {
-                double D = Dp[ml][nl];
-                pHXX[ml][nl] += pTx2[ml][nl] * D;
-                pHYX[ml][nl] += pTy2[ml][nl] * D;
-                pHZX[ml][nl] += pTz2[ml][nl] * D;
-            }
-        }
-
-        // y derivatives
-        for (int P = 0; P < npoints; P++) {
-            std::fill(Up[P], Up[P] + nlocal, 0.0);
-            if (std::fabs(rho_a[P]) > v2_rho_cutoff_) {
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_a[P], phi_y[P], 1, Up[P], 1);
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_x[0], coll_funcs, Up[0], max_functions, 0.0, pTx2[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_y[0], coll_funcs, Up[0], max_functions, 0.0, pTy2[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_z[0], coll_funcs, Up[0], max_functions, 0.0, pTz2[0], max_functions);
-        for (int ml = 0; ml < nlocal; ml++) {
-            for (int nl = 0; nl < nlocal; nl++) {
-                double D = Dp[ml][nl];
-                pHXY[ml][nl] += pTx2[ml][nl] * D;
-                pHYY[ml][nl] += pTy2[ml][nl] * D;
-                pHZY[ml][nl] += pTz2[ml][nl] * D;
-            }
-        }
-
-        // z derivatives
-        for (int P = 0; P < npoints; P++) {
-            std::fill(Up[P], Up[P] + nlocal, 0.0);
-            if (std::fabs(rho_a[P]) > v2_rho_cutoff_) {
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_a[P], phi_z[P], 1, Up[P], 1);
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_x[0], coll_funcs, Up[0], max_functions, 0.0, pTx2[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_y[0], coll_funcs, Up[0], max_functions, 0.0, pTy2[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_z[0], coll_funcs, Up[0], max_functions, 0.0, pTz2[0], max_functions);
-        for (int ml = 0; ml < nlocal; ml++) {
-            for (int nl = 0; nl < nlocal; nl++) {
-                double D = Dp[ml][nl];
-                pHXZ[ml][nl] += pTx2[ml][nl] * D;
-                pHYZ[ml][nl] += pTy2[ml][nl] * D;
-                pHZZ[ml][nl] += pTz2[ml][nl] * D;
-            }
-        }
-
-        // Accumulate contributions to the full Hessian: N.B. these terms are not symmetric!
-        for (int ml = 0; ml < nlocal; ml++) {
-            int A = primary_->function_to_center(function_map[ml]);
-            for (int nl = 0; nl < nlocal; nl++) {
-                int B = primary_->function_to_center(function_map[nl]);
-                Hp[3 * A + 0][3 * B + 0] += pHXX[ml][nl];
-                Hp[3 * A + 1][3 * B + 0] += pHYX[ml][nl];
-                Hp[3 * A + 2][3 * B + 0] += pHZX[ml][nl];
-                Hp[3 * A + 0][3 * B + 1] += pHXY[ml][nl];
-                Hp[3 * A + 1][3 * B + 1] += pHYY[ml][nl];
-                Hp[3 * A + 2][3 * B + 1] += pHZY[ml][nl];
-                Hp[3 * A + 0][3 * B + 2] += pHXZ[ml][nl];
-                Hp[3 * A + 1][3 * B + 2] += pHYZ[ml][nl];
-                Hp[3 * A + 2][3 * B + 2] += pHZZ[ml][nl];
-            }
-        }
+        BlockAtoms atoms(*primary_, function_map);
+        parallel_timer_on("V_XC Hessian", rank);
+        lda_hessian_block(lda, atoms, phi_xx, scratch[rank], H_local[rank]->pointer());
+        parallel_timer_off("V_XC Hessian", rank);
     }
+    for (const auto& Ht : H_local) H->add(Ht);
 
     if (std::isnan(quad_values_["FUNCTIONAL"])) {
         throw PSIEXCEPTION("V: Integrated DFT functional to get NaN. The functional is not numerically stable. Pick a different one.");
@@ -2418,7 +2281,6 @@ SharedMatrix RV::compute_hessian() {
     // RKS
     H->scale(2.0);
     H->hermitivitize();
-//    H->print_out();
 
     return H;
 }
@@ -2674,6 +2536,7 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
     std::vector<double> rhobxq(num_threads_);
     std::vector<double> rhobyq(num_threads_);
     std::vector<double> rhobzq(num_threads_);
+    LowerTriangleAdder adder(nbf_);
 
     // => Compute V <=
 #pragma omp parallel for private(rank) schedule(guided) num_threads(num_threads_)
@@ -2794,18 +2657,10 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
 
         // timer_on("V: LSDA");
         // ==> Contract Ta and Tba aginst φ, replacing a point index with  an AO index <==
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi[0], coll_funcs, Tap[0], max_functions, 0.0, Va2p[0],
-                max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi[0], coll_funcs, Tbp[0], max_functions, 0.0, Vb2p[0],
-                max_functions);
-
-        // ==> Add the adjoint to complete the LDA and GGA contributions  <==
-        for (int m = 0; m < nlocal; m++) {
-            for (int n = 0; n <= m; n++) {
-                Va2p[m][n] = Va2p[n][m] = Va2p[m][n] + Va2p[n][m];
-                Vb2p[m][n] = Vb2p[n][m] = Vb2p[m][n] + Vb2p[n][m];
-            }
-        }
+        dft_integrators::symmetric_contraction(nlocal, npoints, phi, coll_funcs, Tap, max_functions, Va2p,
+                                               max_functions);
+        dft_integrators::symmetric_contraction(nlocal, npoints, phi, coll_funcs, Tbp, max_functions, Vb2p,
+                                               max_functions);
         // timer_off("V: LSDA");
 
         // ==> Meta contribution <== //
@@ -2848,26 +2703,13 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         }
 
         // ==> Unpacking <== //
-        for (int ml = 0; ml < nlocal; ml++) {
-            int mg = function_map[ml];
-            for (int nl = 0; nl < ml; nl++) {
-                int ng = function_map[nl];
-#pragma omp atomic update
-                Vap[mg][ng] += Va2p[ml][nl];
-#pragma omp atomic update
-                Vap[ng][mg] += Va2p[ml][nl];
-#pragma omp atomic update
-                Vbp[mg][ng] += Vb2p[ml][nl];
-#pragma omp atomic update
-                Vbp[ng][mg] += Vb2p[ml][nl];
-            }
-#pragma omp atomic update
-            Vap[mg][mg] += Va2p[ml][ml];
-#pragma omp atomic update
-            Vbp[mg][mg] += Vb2p[ml][ml];
-        }
+        adder.add(function_map, Va2p, Vap);
+        adder.add(function_map, Vb2p, Vbp);
         parallel_timer_off("V_xc", rank);
     }
+
+    Va_AO->copy_lower_to_upper();
+    Vb_AO->copy_lower_to_upper();
 
     // Do we need VV10?
     double vv10_e = 0.0;
@@ -2947,6 +2789,7 @@ std::vector<SharedMatrix> UV::compute_fock_derivatives() {
         throw PSIEXCEPTION("DFT Hessian: UKS does not support GGAs or MGGAs yet");
     }
 
+    int old_deriv = point_workers_[0]->deriv();
     int old_func_deriv = functional_->deriv();
 
     // How many functions are there (for lda in Vtemp, T)
@@ -2959,21 +2802,14 @@ std::vector<SharedMatrix> UV::compute_fock_derivatives() {
         point_workers_[i]->set_deriv(1);
     }
 
-    // Per [R]ank quantities
-    std::vector<std::shared_ptr<Vector>> R_rho_x, R_rho_y, R_rho_z;
-    std::vector<SharedMatrix> R_Vxa_local, R_Vxb_local;
+    // Per thread quantities
+    std::vector<LDAScratch> scratch;
     for (size_t i = 0; i < num_threads_; i++) {
-        R_Vxa_local.push_back(std::make_shared<Matrix>("Vx Temp", max_functions, max_functions));
-        R_Vxb_local.push_back(std::make_shared<Matrix>("Vx Temp", max_functions, max_functions));
-
+        scratch.emplace_back(2, max_points, max_functions);
         functional_workers_[i]->set_deriv(2);
         functional_workers_[i]->allocate();
     }
-    // Output quantities
-    std::vector<SharedMatrix> Vx_AO;
-    for (size_t i = 0; i < 6*natoms; i++) {
-        Vx_AO.push_back(std::make_shared<Matrix>("Vx AO Temp", nbf_, nbf_));
-    }
+    LowerTriangleAdder adder(nbf_);
 
 // Traverse the blocks of points
 #pragma omp parallel for private(rank) schedule(guided) num_threads(num_threads_)
@@ -2986,20 +2822,11 @@ std::vector<SharedMatrix> UV::compute_fock_derivatives() {
         // => Setup <= //
         std::shared_ptr<SuperFunctional> fworker = functional_workers_[rank];
         std::shared_ptr<PointFunctions> pworker = point_workers_[rank];
-        double **Vxa_localp = R_Vxa_local[rank]->pointer();
-        double **Vxb_localp = R_Vxb_local[rank]->pointer();
-
-        // => Compute blocks <= //
-        auto Tap = pworker->scratch()[0]->pointer();
-        auto Tbp = pworker->scratch()[1]->pointer();
 
         std::shared_ptr<BlockOPoints> block = grid_->blocks()[Q];
         int npoints = block->npoints();
         double* w = block->w();
         const std::vector<int>& function_map = block->functions_local_to_global();
-        auto Dap = pworker->D_scratch()[0]->pointer();
-        auto Dbp = pworker->D_scratch()[1]->pointer();
-        int nlocal = function_map.size();
 
         // Compute Rho, Phi, etc
         parallel_timer_on("Properties", rank);
@@ -3012,218 +2839,55 @@ std::vector<SharedMatrix> UV::compute_fock_derivatives() {
         auto& vals = fworker->compute_functional(pworker->point_values(), npoints);
         parallel_timer_off("Functional", rank);
 
-        // => Grab quantities <= //
-        // LDA
-        auto phi = pworker->basis_value("PHI")->pointer();
-        auto phi_x = pworker->basis_value("PHI_X")->pointer();
-        auto phi_y = pworker->basis_value("PHI_Y")->pointer();
-        auto phi_z = pworker->basis_value("PHI_Z")->pointer();
+        LDABlock lda;
+        lda.nspin = 2;
+        lda.npoints = npoints;
+        lda.phi = pworker->basis_value("PHI")->pointer();
+        lda.phi_x[0] = pworker->basis_value("PHI_X")->pointer();
+        lda.phi_x[1] = pworker->basis_value("PHI_Y")->pointer();
+        lda.phi_x[2] = pworker->basis_value("PHI_Z")->pointer();
+        lda.coll_funcs = pworker->basis_value("PHI")->ncol();
+        lda.max_functions = max_functions;
         auto rho_a = pworker->point_value("RHO_A")->pointer();
-        auto rho_b = pworker->point_value("RHO_B")->pointer();
         auto v_rho_a = vals["V_RHO_A"]->pointer();
-        auto v_rho_b = vals["V_RHO_B"]->pointer();
         auto v_rho_aa = vals["V_RHO_A_RHO_A"]->pointer();
+        lda.D[0] = pworker->D_scratch()[0]->pointer();
+        lda.wv[0].assign(npoints, 0.0);
+        lda.wvv[0][0].assign(npoints, 0.0);
+        auto rho_b = pworker->point_value("RHO_B")->pointer();
+        auto v_rho_b = vals["V_RHO_B"]->pointer();
         auto v_rho_ab = vals["V_RHO_A_RHO_B"]->pointer();
         auto v_rho_bb = vals["V_RHO_B_RHO_B"]->pointer();
+        lda.D[1] = pworker->D_scratch()[1]->pointer();
+        lda.wv[1].assign(npoints, 0.0);
+        lda.wvv[0][1].assign(npoints, 0.0);
+        lda.wvv[1][1].assign(npoints, 0.0);
+        // The extra 0.5, relative to RKS, is needed because RKS v_rho_aa is the average of v_rho_aa and v_rho_ab.
         for (int P = 0; P < npoints; P++) {
-            if (std::fabs(rho_a[P]) + std::fabs(rho_b[P]) < v2_rho_cutoff_) {
-                v_rho_a[P] = 0.0;
-                v_rho_b[P] = 0.0;
-                v_rho_aa[P] = 0.0;
-                v_rho_ab[P] = 0.0;
-                v_rho_bb[P] = 0.0;
-            }
+            if (std::fabs(rho_a[P]) + std::fabs(rho_b[P]) < v2_rho_cutoff_) continue;
+            lda.wv[0][P] = 0.5 * w[P] * v_rho_a[P];
+            lda.wvv[0][0][P] = 0.5 * w[P] * v_rho_aa[P];
+            lda.wv[1][P] = 0.5 * w[P] * v_rho_b[P];
+            lda.wvv[0][1][P] = 0.5 * w[P] * v_rho_ab[P];
+            lda.wvv[1][1][P] = 0.5 * w[P] * v_rho_bb[P];
         }
-        size_t coll_funcs = pworker->basis_value("PHI")->ncol();
-        for(int atom = 0; atom < primary_->molecule()->natom(); ++atom){
-            // Find first and last basis functions on this atom, from the subset of bfs being handled by this block of points
-            auto first_func_iter = std::find_if(function_map.begin(), function_map.end(), [&](int i) {return primary_->function_to_center(i) == atom;});
-            if(first_func_iter == function_map.end()) continue;
-            auto last_func_riter = std::find_if(function_map.rbegin(), function_map.rend(), [&](int i) {return primary_->function_to_center(i) == atom;});
-            if(last_func_riter == function_map.rend()) continue;
-            auto last_func_iter = last_func_riter.base(); // convert to forward iterator
+        lda.wvv[1][0] = lda.wvv[0][1];
 
-            int first_func_addr = std::distance(function_map.begin(), first_func_iter);
-            int nfuncs = std::distance(first_func_iter, last_func_iter);
+        BlockAtoms atoms(*primary_, function_map);
+        parallel_timer_on("V_XCd", rank);
+        lda_fock_derivatives_block(lda, atoms, function_map, scratch[rank], adder, Vx);
+        parallel_timer_off("V_XCd", rank);
+    }
 
-            /*
-             * X derivatives
-             */
-            // T = ɸ D, remembering that only the bfs centered on the current atom of interest contribute to the derivative
-            C_DGEMM('N', 'N', npoints, nfuncs, nlocal, 1.0, phi[0], coll_funcs, &Dap[0][first_func_addr], max_functions, 0.0, Tap[0], max_functions);
-            C_DGEMM('N', 'N', npoints, nfuncs, nlocal, 1.0, phi[0], coll_funcs, &Dbp[0][first_func_addr], max_functions, 0.0, Tbp[0], max_functions);
-            for (int P = 0; P < npoints; P++) {
-                // ρ_x  = T ɸ_x^t
-                double rho_xaP = C_DDOT(nfuncs, Tap[P], 1, &phi_x[P][first_func_addr], 1);
-                double rho_xbP = C_DDOT(nfuncs, Tbp[P], 1, &phi_x[P][first_func_addr], 1);
-                // Now redefine the intermediate T:
-                //
-                //       /  | ∂^2 F
-                // T <- | ɸ | ----- ρ_x
-                //       \  | ∂ ρ^2
-                std::fill(Tap[P], Tap[P] + nlocal, 0);
-                std::fill(Tbp[P], Tbp[P] + nlocal, 0);
-                // The extra 0.5, relative to RKS, is needed because RKS v_rho_aa is the average of v_rho_aa and v_rho_ab.
-                C_DAXPY(nlocal, -0.5 * w[P] * (v_rho_aa[P] * rho_xaP + v_rho_ab[P] * rho_xbP), phi[P], 1, Tap[P], 1);
-                C_DAXPY(nlocal, -0.5 * w[P] * (v_rho_ab[P] * rho_xaP + v_rho_bb[P] * rho_xbP), phi[P], 1, Tbp[P], 1);
-                //
-                //       /    | ∂ F
-                // T <- | ɸ_x | ---
-                //       \    | ∂ ρ
-                C_DAXPY(nfuncs, -0.5 * v_rho_a[P] * w[P], &phi_x[P][first_func_addr], 1, &Tap[P][first_func_addr], 1);
-                C_DAXPY(nfuncs, -0.5 * v_rho_b[P] * w[P], &phi_x[P][first_func_addr], 1, &Tbp[P][first_func_addr], 1);
-            }
-            //         |  \
-            // Vx <- T | ɸ |
-            //         |  /
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], max_functions, phi[0], coll_funcs, 0.0, Vxa_localp[0], max_functions);
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], max_functions, phi[0], coll_funcs, 0.0, Vxb_localp[0], max_functions);
-            // => Accumulate the result <= //
-            auto Vxap = Vx[6*atom + 0]->pointer();
-            for (int ml = 0; ml < nlocal; ml++) {
-                int mg = function_map[ml];
-                for (int nl = 0; nl < nlocal; nl++) {
-                    int ng = function_map[nl];
-                    double result = Vxa_localp[ml][nl] + Vxa_localp[nl][ml];
-#pragma omp atomic update
-                     Vxap[mg][ng] += result;
-#pragma omp atomic update
-                     Vxap[ng][mg] += result;
-                }
-            }
-            auto Vxbp = Vx[6*atom + 1]->pointer();
-            for (int ml = 0; ml < nlocal; ml++) {
-                int mg = function_map[ml];
-                for (int nl = 0; nl < nlocal; nl++) {
-                    int ng = function_map[nl];
-                    double result = Vxb_localp[ml][nl] + Vxb_localp[nl][ml];
-#pragma omp atomic update
-                     Vxbp[mg][ng] += result;
-#pragma omp atomic update
-                     Vxbp[ng][mg] += result;
-                }
-            }
-
-            /*
-             * Y derivatives
-             */
-            // T = ɸ D, remembering that only the bfs centered on the current atom of interest contribute to the derivative
-            C_DGEMM('N', 'N', npoints, nfuncs, nlocal, 1.0, phi[0], coll_funcs, &Dap[0][first_func_addr], max_functions, 0.0, Tap[0], max_functions);
-            C_DGEMM('N', 'N', npoints, nfuncs, nlocal, 1.0, phi[0], coll_funcs, &Dbp[0][first_func_addr], max_functions, 0.0, Tbp[0], max_functions);
-            for (int P = 0; P < npoints; P++) {
-                // ρ_y  = T ɸ_y^t
-                double rho_yaP = C_DDOT(nfuncs, Tap[P], 1, &phi_y[P][first_func_addr], 1);
-                double rho_ybP = C_DDOT(nfuncs, Tbp[P], 1, &phi_y[P][first_func_addr], 1);
-                // Now redefine the intermediate T:
-                //
-                //       /  | ∂^2 F
-                // T <- | ɸ | ----- ρ_y
-                //       \  | ∂ ρ^2
-                std::fill(Tap[P], Tap[P] + nlocal, 0);
-                std::fill(Tbp[P], Tbp[P] + nlocal, 0);
-                // TODO: Figure out what the 0.5 is doing.
-                C_DAXPY(nlocal, -0.5 * w[P] * (v_rho_aa[P] * rho_yaP + v_rho_ab[P] * rho_ybP), phi[P], 1, Tap[P], 1);
-                C_DAXPY(nlocal, -0.5 * w[P] * (v_rho_ab[P] * rho_yaP + v_rho_bb[P] * rho_ybP), phi[P], 1, Tbp[P], 1);
-                //
-                //       /    | ∂ F
-                // T <- | ɸ_y | ---
-                //       \    | ∂ ρ
-                C_DAXPY(nfuncs, -0.5 * v_rho_a[P] * w[P], &phi_y[P][first_func_addr], 1, &Tap[P][first_func_addr], 1);
-                C_DAXPY(nfuncs, -0.5 * v_rho_b[P] * w[P], &phi_y[P][first_func_addr], 1, &Tbp[P][first_func_addr], 1);
-            }
-            //         |  \
-            // Vx <- T | ɸ |
-            //         |  /
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], max_functions, phi[0], coll_funcs, 0.0, Vxa_localp[0], max_functions);
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], max_functions, phi[0], coll_funcs, 0.0, Vxb_localp[0], max_functions);
-            // => Accumulate the result <= //
-            auto Vyap = Vx[6*atom + 2]->pointer();
-            for (int ml = 0; ml < nlocal; ml++) {
-                int mg = function_map[ml];
-                for (int nl = 0; nl < nlocal; nl++) {
-                    int ng = function_map[nl];
-                    double result = Vxa_localp[ml][nl] + Vxa_localp[nl][ml];
-#pragma omp atomic update
-                     Vyap[mg][ng] += result;
-#pragma omp atomic update
-                     Vyap[ng][mg] += result;
-                }
-            }
-            auto Vybp = Vx[6*atom + 3]->pointer();
-            for (int ml = 0; ml < nlocal; ml++) {
-                int mg = function_map[ml];
-                for (int nl = 0; nl < nlocal; nl++) {
-                    int ng = function_map[nl];
-                    double result = Vxb_localp[ml][nl] + Vxb_localp[nl][ml];
-#pragma omp atomic update
-                     Vybp[mg][ng] += result;
-#pragma omp atomic update
-                     Vybp[ng][mg] += result;
-                }
-            }
-
-            /*
-             * Z derivatives
-             */
-            // T = ɸ D, remembering that only the bfs centered on the current atom of interest contribute to the derivative
-            C_DGEMM('N', 'N', npoints, nfuncs, nlocal, 1.0, phi[0], coll_funcs, &Dap[0][first_func_addr], max_functions, 0.0, Tap[0], max_functions);
-            C_DGEMM('N', 'N', npoints, nfuncs, nlocal, 1.0, phi[0], coll_funcs, &Dbp[0][first_func_addr], max_functions, 0.0, Tbp[0], max_functions);
-            for (int P = 0; P < npoints; P++) {
-                // ρ_z  = T ɸ_z^t
-                double rho_zaP = C_DDOT(nfuncs, Tap[P], 1, &phi_z[P][first_func_addr], 1);
-                double rho_zbP = C_DDOT(nfuncs, Tbp[P], 1, &phi_z[P][first_func_addr], 1);
-                // Now redefine the intermediate T:
-                //
-                //       /  | ∂^2 F
-                // T <- | ɸ | ----- ρ_z
-                //       \  | ∂ ρ^2
-                std::fill(Tap[P], Tap[P] + nlocal, 0);
-                std::fill(Tbp[P], Tbp[P] + nlocal, 0);
-                // TODO: Figure out what the 0.5 is doing.
-                C_DAXPY(nlocal, -0.5 * w[P] * (v_rho_aa[P] * rho_zaP + v_rho_ab[P] * rho_zbP), phi[P], 1, Tap[P], 1);
-                C_DAXPY(nlocal, -0.5 * w[P] * (v_rho_ab[P] * rho_zaP + v_rho_bb[P] * rho_zbP), phi[P], 1, Tbp[P], 1);
-                //
-                //       /    | ∂ F
-                // T <- | ɸ_z | ---
-                //       \    | ∂ ρ
-                C_DAXPY(nfuncs, -0.5 * v_rho_a[P] * w[P], &phi_z[P][first_func_addr], 1, &Tap[P][first_func_addr], 1);
-                C_DAXPY(nfuncs, -0.5 * v_rho_b[P] * w[P], &phi_z[P][first_func_addr], 1, &Tbp[P][first_func_addr], 1);
-            }
-            //         |  \
-            // Vx <- T | ɸ |
-            //         |  /
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], max_functions, phi[0], coll_funcs, 0.0, Vxa_localp[0], max_functions);
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], max_functions, phi[0], coll_funcs, 0.0, Vxb_localp[0], max_functions);
-            // => Accumulate the result <= //
-            auto Vzap = Vx[6*atom + 4]->pointer();
-            for (int ml = 0; ml < nlocal; ml++) {
-                int mg = function_map[ml];
-                for (int nl = 0; nl < nlocal; nl++) {
-                    int ng = function_map[nl];
-                    double result = Vxa_localp[ml][nl] + Vxa_localp[nl][ml];
-#pragma omp atomic update
-                     Vzap[mg][ng] += result;
-#pragma omp atomic update
-                     Vzap[ng][mg] += result;
-                }
-            }
-            auto Vzbp = Vx[6*atom + 5]->pointer();
-            for (int ml = 0; ml < nlocal; ml++) {
-                int mg = function_map[ml];
-                for (int nl = 0; nl < nlocal; nl++) {
-                    int ng = function_map[nl];
-                    double result = Vxb_localp[ml][nl] + Vxb_localp[nl][ml];
-#pragma omp atomic update
-                     Vzbp[mg][ng] += result;
-#pragma omp atomic update
-                     Vzbp[ng][mg] += result;
-                }
-            }
-        }
+    // The adder skips the upper triangles, and each block only added half of its contribution
+    for (auto& V : Vx) {
+        V->copy_lower_to_upper();
+        V->scale(2.0);
     }
 
     // Reset the workers
     for (size_t i = 0; i < num_threads_; i++) {
+        point_workers_[i]->set_deriv(old_deriv);
         functional_workers_[i]->set_deriv(old_func_deriv);
         functional_workers_[i]->allocate();
     }
@@ -3318,10 +2982,11 @@ void UV::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret)
     // Output quantities
     std::vector<SharedMatrix> Vax_AO;
     std::vector<SharedMatrix> Vbx_AO;
-    for (size_t i = 0; i < Dx.size(); i++) {
+    for (size_t i = 0; i < Dx.size() / 2; i++) {
         Vbx_AO.push_back(std::make_shared<Matrix>("Vax AO Temp", nbf_, nbf_));
         Vax_AO.push_back(std::make_shared<Matrix>("Vbx AO Temp", nbf_, nbf_));
     }
+    LowerTriangleAdder adder(nbf_);
 
     // => Compute Vx <=
 #pragma omp parallel for private(rank) schedule(guided) num_threads(num_threads_)
@@ -3351,7 +3016,7 @@ void UV::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret)
 
         // ==> Compute rho, gamma, etc. for block <==
         parallel_timer_on("Properties", rank);
-        pworker->compute_points(block);
+        pworker->compute_points(block, false);
         parallel_timer_off("Properties", rank);
 
         // ==> Compute functional values for block <==
@@ -3420,13 +3085,13 @@ void UV::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret)
             auto Daxp = Dx_vec[2 * dindex]->pointer();
             auto Dbxp = Dx_vec[2 * dindex + 1]->pointer();
 
-            // ===> Build Rotated Densities <=== //
+            // ===> Build Rotated Densities, plus their transposes <=== //
             for (int ml = 0; ml < nlocal; ml++) {
                 int mg = function_map[ml];
                 for (int nl = 0; nl < nlocal; nl++) {
                     int ng = function_map[nl];
-                    Dax_localp[ml][nl] = Daxp[mg][ng];
-                    Dbx_localp[ml][nl] = Dbxp[mg][ng];
+                    Dax_localp[ml][nl] = Daxp[mg][ng] + Daxp[ng][mg];
+                    Dbx_localp[ml][nl] = Dbxp[mg][ng] + Dbxp[ng][mg];
                 }
             }
 
@@ -3436,13 +3101,9 @@ void UV::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret)
             parallel_timer_on("Derivative Properties", rank);
             C_DGEMM('N', 'N', npoints, nlocal, nlocal, 1.0, phi[0], coll_funcs, Dax_localp[0], max_functions, 0.0,
                     Tap[0], max_functions);
-            C_DGEMM('N', 'T', npoints, nlocal, nlocal, 1.0, phi[0], coll_funcs, Dax_localp[0], max_functions, 1.0,
-                    Tap[0], max_functions);
 
             // Beta
             C_DGEMM('N', 'N', npoints, nlocal, nlocal, 1.0, phi[0], coll_funcs, Dbx_localp[0], max_functions, 0.0,
-                    Tbp[0], max_functions);
-            C_DGEMM('N', 'T', npoints, nlocal, nlocal, 1.0, phi[0], coll_funcs, Dbx_localp[0], max_functions, 1.0,
                     Tbp[0], max_functions);
 
             // ρk = einsum("mnσ, pm, pn -> pσ", Dk, φ, φ)
@@ -3683,46 +3344,23 @@ void UV::compute_Vx(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret)
                 }
             }
 
-            // ===> Contract Ta and Tb aginst φ, replacing a point index with  an AO index <===
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi[0], coll_funcs, Tap[0], max_functions, 0.0,
-                    Vax_localp[0], max_functions);
-            C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi[0], coll_funcs, Tbp[0], max_functions, 0.0,
-                    Vbx_localp[0], max_functions);
-
-            // ===> Add the adjoint to complete the LDA and GGA contributions  <===
-            for (int m = 0; m < nlocal; m++) {
-                for (int n = 0; n <= m; n++) {
-                    Vax_localp[m][n] = Vax_localp[n][m] = Vax_localp[m][n] + Vax_localp[n][m];
-                    Vbx_localp[m][n] = Vbx_localp[n][m] = Vbx_localp[m][n] + Vbx_localp[n][m];
-                }
-            }
+            // ===> Contract T against φ, replacing a point index with an AO index, and add the adjoint <===
+            C_DSYR2K('L', 'T', nlocal, npoints, 1.0, phi[0], coll_funcs, Tap[0], max_functions, 0.0, Vax_localp[0],
+                     max_functions);
+            C_DSYR2K('L', 'T', nlocal, npoints, 1.0, phi[0], coll_funcs, Tbp[0], max_functions, 0.0, Vbx_localp[0],
+                     max_functions);
 
             // => Unpacking <= //
             auto Vaxp = Vax_AO[dindex]->pointer();
             auto Vbxp = Vbx_AO[dindex]->pointer();
-            for (int ml = 0; ml < nlocal; ml++) {
-                int mg = function_map[ml];
-                for (int nl = 0; nl < ml; nl++) {
-                    int ng = function_map[nl];
-
-#pragma omp atomic update
-                    Vaxp[mg][ng] += Vax_localp[ml][nl];
-#pragma omp atomic update
-                    Vaxp[ng][mg] += Vax_localp[ml][nl];
-
-#pragma omp atomic update
-                    Vbxp[mg][ng] += Vbx_localp[ml][nl];
-#pragma omp atomic update
-                    Vbxp[ng][mg] += Vbx_localp[ml][nl];
-                }
-#pragma omp atomic update
-                Vaxp[mg][mg] += Vax_localp[ml][ml];
-#pragma omp atomic update
-                Vbxp[mg][mg] += Vbx_localp[ml][ml];
-            }
+            adder.add(function_map, Vax_localp, Vaxp);
+            adder.add(function_map, Vbx_localp, Vbxp);
             parallel_timer_off("V_XCd", rank);
         }
     }
+
+    for (auto& V : Vax_AO) V->copy_lower_to_upper();
+    for (auto& V : Vbx_AO) V->copy_lower_to_upper();
 
     // Set the result
     for (size_t i = 0; i < (Dx.size() / 2); i++) {
@@ -4117,7 +3755,6 @@ SharedMatrix UV::compute_hessian() {
     // ==> Build the target Hessian Matrix <==
     int natom = primary_->molecule()->natom();
     auto H = std::make_shared<Matrix>("XC Hessian", 3 * natom, 3 * natom);
-    auto Hp = H->pointer();
 
     // ==> Thread info <==
     int rank = 0;
@@ -4142,321 +3779,89 @@ SharedMatrix UV::compute_hessian() {
     }
 
     // ==> Per thread temporaries <==
-    std::vector<SharedMatrix> V_local;
-    std::vector<std::shared_ptr<Vector>> Q_temp;
+    std::vector<LDAScratch> scratch;
+    std::vector<SharedMatrix> H_local;
     for (size_t i = 0; i < num_threads_; i++) {
-        V_local.push_back(std::make_shared<Matrix>("V Temp", max_functions, max_functions));
-        Q_temp.push_back(std::make_shared<Vector>("Quadrature Tempt", max_points));
+        scratch.emplace_back(2, max_points, max_functions);
+        H_local.push_back(H->clone());
     }
 
-    auto QT = std::make_shared<Vector>("Quadrature Temp", max_points);
     const auto& blocks = grid_->blocks();
 
     // => Master Loop <=
+#pragma omp parallel for private(rank) schedule(guided) num_threads(num_threads_)
     for (size_t Q = 0; Q < blocks.size(); Q++) {
         // ==> Get thread info <==
 #ifdef _OPENMP
         rank = omp_get_thread_num();
 #endif
 
-        // ==> Setup workers and scratch
+        // ==> Setup workers <==
         auto fworker = functional_workers_[rank];
         auto pworker = point_workers_[rank];
-        auto V2p = V_local[rank]->pointer();
-        auto Dap = pworker->D_scratch()[0]->pointer();
-        auto Dbp = pworker->D_scratch()[1]->pointer();
-        auto tmpHXX = pworker->D_scratch()[0]->clone();
-        auto tmpHXY = pworker->D_scratch()[0]->clone();
-        auto tmpHXZ = pworker->D_scratch()[0]->clone();
-        auto tmpHYX = pworker->D_scratch()[0]->clone();
-        auto tmpHYY = pworker->D_scratch()[0]->clone();
-        auto tmpHYZ = pworker->D_scratch()[0]->clone();
-        auto tmpHZX = pworker->D_scratch()[0]->clone();
-        auto tmpHZY = pworker->D_scratch()[0]->clone();
-        auto tmpHZZ = pworker->D_scratch()[0]->clone();
-        auto pHXX = tmpHXX->pointer();
-        auto pHXY = tmpHXY->pointer();
-        auto pHXZ = tmpHXZ->pointer();
-        auto pHYX = tmpHYX->pointer();
-        auto pHYY = tmpHYY->pointer();
-        auto pHYZ = tmpHYZ->pointer();
-        auto pHZX = tmpHZX->pointer();
-        auto pHZY = tmpHZY->pointer();
-        auto pHZZ = tmpHZZ->pointer();
-
-        // Scratch
-        auto Tap = pworker->scratch()[0]->pointer();
-        auto Tbp = pworker->scratch()[1]->pointer();
-        // This seems dangerous. Is making U spin-free a good idea?
-        auto Ua_local(pworker->scratch()[0]->clone());
-        auto Uap = Ua_local->pointer();
-        auto Ub_local(pworker->scratch()[1]->clone());
-        auto Ubp = Ub_local->pointer();
-
-        // TODO: these need to be threaded eventually, to fit in with the new infrastructure
-        // Directional Temps
-        auto Txa(Ua_local->clone());
-        auto Tya(Ua_local->clone());
-        auto Tza(Ua_local->clone());
-        auto Txb(Ub_local->clone());
-        auto Tyb(Ub_local->clone());
-        auto Tzb(Ub_local->clone());
-        auto pTx2a = Txa->pointer();
-        auto pTy2a = Tya->pointer();
-        auto pTz2a = Tza->pointer();
-        auto pTx2b = Txb->pointer();
-        auto pTy2b = Tyb->pointer();
-        auto pTz2b = Tzb->pointer();
 
         auto block = blocks[Q];
         int npoints = block->npoints();
-        auto x = block->x();
-        auto y = block->y();
-        auto z = block->z();
         auto w = block->w();
         const auto& function_map = block->functions_local_to_global();
-        int nlocal = function_map.size();
 
         // ==> Compute values at points <==
+        parallel_timer_on("Properties", rank);
         pworker->compute_points(block);
-        auto& vals = fworker->compute_functional(pworker->point_values(), npoints);
+        parallel_timer_off("Properties", rank);
 
-        auto phi = pworker->basis_value("PHI")->pointer();
-        auto phi_x = pworker->basis_value("PHI_X")->pointer();
-        auto phi_y = pworker->basis_value("PHI_Y")->pointer();
-        auto phi_z = pworker->basis_value("PHI_Z")->pointer();
-        auto phi_xx = pworker->basis_value("PHI_XX")->pointer();
-        auto phi_xy = pworker->basis_value("PHI_XY")->pointer();
-        auto phi_xz = pworker->basis_value("PHI_XZ")->pointer();
-        auto phi_yy = pworker->basis_value("PHI_YY")->pointer();
-        auto phi_yz = pworker->basis_value("PHI_YZ")->pointer();
-        auto phi_zz = pworker->basis_value("PHI_ZZ")->pointer();
-        auto rho_a = pworker->point_value("RHO_A")->pointer();
-        auto rho_b = pworker->point_value("RHO_B")->pointer();
-        auto v_rho_a = vals["V_RHO_A"]->pointer();
-        auto v_rho_b = vals["V_RHO_B"]->pointer();
-        auto v_rho_aa = vals["V_RHO_A_RHO_A"]->pointer();
-        auto v_rho_ab = vals["V_RHO_A_RHO_B"]->pointer();
-        auto v_rho_bb = vals["V_RHO_B_RHO_B"]->pointer();
-        size_t coll_funcs = pworker->basis_value("PHI")->ncol();
+        parallel_timer_on("Functional", rank);
+        auto& vals = fworker->compute_functional(pworker->point_values(), npoints);
+        parallel_timer_off("Functional", rank);
 
         // ==> LSDA Contribution <== //
-
-        for (int ml = 0; ml < nlocal; ml++) {
-            std::fill(pHXX[ml], pHXX[ml] + nlocal, 0);
-            std::fill(pHXY[ml], pHXY[ml] + nlocal, 0);
-            std::fill(pHXZ[ml], pHXZ[ml] + nlocal, 0);
-            std::fill(pHYX[ml], pHYX[ml] + nlocal, 0);
-            std::fill(pHYY[ml], pHYY[ml] + nlocal, 0);
-            std::fill(pHYZ[ml], pHYZ[ml] + nlocal, 0);
-            std::fill(pHZX[ml], pHZX[ml] + nlocal, 0);
-            std::fill(pHZY[ml], pHZY[ml] + nlocal, 0);
-            std::fill(pHZZ[ml], pHZZ[ml] + nlocal, 0);
-        }
-
-        /*
-         *                        mn  ∂ F
-         *  H_mn <- 2 D_ab ɸ_a ɸ_b    ---
-         *                            ∂ ρ
-         */
-        // T = ɸ D
-        C_DGEMM('N', 'N', npoints, nlocal, nlocal, 1.0, phi[0], coll_funcs, Dap[0], max_functions, 0.0, Tap[0],
-                max_functions);
-        C_DGEMM('N', 'N', npoints, nlocal, nlocal, 1.0, phi[0], coll_funcs, Dbp[0], max_functions, 0.0, Tbp[0],
-                max_functions);
+        LDABlock lda;
+        lda.nspin = 2;
+        lda.npoints = npoints;
+        lda.phi = pworker->basis_value("PHI")->pointer();
+        lda.phi_x[0] = pworker->basis_value("PHI_X")->pointer();
+        lda.phi_x[1] = pworker->basis_value("PHI_Y")->pointer();
+        lda.phi_x[2] = pworker->basis_value("PHI_Z")->pointer();
+        lda.coll_funcs = pworker->basis_value("PHI")->ncol();
+        lda.max_functions = max_functions;
+        auto rho_a = pworker->point_value("RHO_A")->pointer();
+        auto v_rho_a = vals["V_RHO_A"]->pointer();
+        auto v_rho_aa = vals["V_RHO_A_RHO_A"]->pointer();
+        lda.D[0] = pworker->D_scratch()[0]->pointer();
+        lda.wv[0].assign(npoints, 0.0);
+        lda.wvv[0][0].assign(npoints, 0.0);
+        auto rho_b = pworker->point_value("RHO_B")->pointer();
+        auto v_rho_b = vals["V_RHO_B"]->pointer();
+        auto v_rho_ab = vals["V_RHO_A_RHO_B"]->pointer();
+        auto v_rho_bb = vals["V_RHO_B_RHO_B"]->pointer();
+        lda.D[1] = pworker->D_scratch()[1]->pointer();
+        lda.wv[1].assign(npoints, 0.0);
+        lda.wvv[0][1].assign(npoints, 0.0);
+        lda.wvv[1][1].assign(npoints, 0.0);
         for (int P = 0; P < npoints; P++) {
-            std::fill(Uap[P], Uap[P] + nlocal, 0.0);
-            if (std::fabs(rho_a[P]) + std::fabs(rho_b[P]) > v2_rho_cutoff_) {
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_a[P], Tap[P], 1, Uap[P], 1);
-                // Uap is not a typo: this intermediate is spin-summed.
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_b[P], Tbp[P], 1, Uap[P], 1);
-            }
+            if (std::fabs(rho_a[P]) + std::fabs(rho_b[P]) < v2_rho_cutoff_) continue;
+            lda.wv[0][P] = 2.0 * w[P] * v_rho_a[P];
+            lda.wvv[0][0][P] = 4.0 * w[P] * v_rho_aa[P];
+            lda.wv[1][P] = 2.0 * w[P] * v_rho_b[P];
+            lda.wvv[0][1][P] = 4.0 * w[P] * v_rho_ab[P];
+            lda.wvv[1][1][P] = 4.0 * w[P] * v_rho_bb[P];
         }
-        for (int ml = 0; ml < nlocal; ml++) {
-            int A = primary_->function_to_center(function_map[ml]);
-            double Txx = C_DDOT(npoints, &Uap[0][ml], max_functions, &phi_xx[0][ml], coll_funcs);
-            double Txy = C_DDOT(npoints, &Uap[0][ml], max_functions, &phi_xy[0][ml], coll_funcs);
-            double Txz = C_DDOT(npoints, &Uap[0][ml], max_functions, &phi_xz[0][ml], coll_funcs);
-            double Tyy = C_DDOT(npoints, &Uap[0][ml], max_functions, &phi_yy[0][ml], coll_funcs);
-            double Tyz = C_DDOT(npoints, &Uap[0][ml], max_functions, &phi_yz[0][ml], coll_funcs);
-            double Tzz = C_DDOT(npoints, &Uap[0][ml], max_functions, &phi_zz[0][ml], coll_funcs);
-            Hp[3 * A + 0][3 * A + 0] += Txx;
-            Hp[3 * A + 0][3 * A + 1] += Txy;
-            Hp[3 * A + 0][3 * A + 2] += Txz;
-            Hp[3 * A + 1][3 * A + 0] += Txy;
-            Hp[3 * A + 1][3 * A + 1] += Tyy;
-            Hp[3 * A + 1][3 * A + 2] += Tyz;
-            Hp[3 * A + 2][3 * A + 0] += Txz;
-            Hp[3 * A + 2][3 * A + 1] += Tyz;
-            Hp[3 * A + 2][3 * A + 2] += Tzz;
-        }
+        lda.wvv[1][0] = lda.wvv[0][1];
 
-        /*
-         *                        m             n  ∂^2 F
-         *  H_mn <- 4 D_ab ɸ_a ɸ_b  D_cd ɸ_c ɸ_d   ------
-         *                                         ∂ ρ^2
-         */
+        double** phi_xx[6];
+        phi_xx[0] = pworker->basis_value("PHI_XX")->pointer();
+        phi_xx[1] = pworker->basis_value("PHI_XY")->pointer();
+        phi_xx[2] = pworker->basis_value("PHI_XZ")->pointer();
+        phi_xx[3] = pworker->basis_value("PHI_YY")->pointer();
+        phi_xx[4] = pworker->basis_value("PHI_YZ")->pointer();
+        phi_xx[5] = pworker->basis_value("PHI_ZZ")->pointer();
 
-        for (int P = 0; P < npoints; P++) {
-            std::fill(Uap[P], Uap[P] + nlocal, 0.0);
-            std::fill(Ubp[P], Ubp[P] + nlocal, 0.0);
-            if (std::fabs(rho_a[P]) > v2_rho_cutoff_) {
-                C_DAXPY(nlocal, 4.0 * w[P] * v_rho_aa[P], Tap[P], 1, Uap[P], 1);
-                C_DAXPY(nlocal, 4.0 * w[P] * v_rho_ab[P], Tbp[P], 1, Uap[P], 1);
-                C_DAXPY(nlocal, 4.0 * w[P] * v_rho_ab[P], Tap[P], 1, Ubp[P], 1);
-                C_DAXPY(nlocal, 4.0 * w[P] * v_rho_bb[P], Tbp[P], 1, Ubp[P], 1);
-            }
-        }
-        for (int P = 0; P < npoints; P++) {
-            for (int ml = 0; ml < nlocal; ml++) {
-                pTx2a[P][ml] = Tap[P][ml] * phi_x[P][ml];
-                pTy2a[P][ml] = Tap[P][ml] * phi_y[P][ml];
-                pTz2a[P][ml] = Tap[P][ml] * phi_z[P][ml];
-                pTx2b[P][ml] = Tbp[P][ml] * phi_x[P][ml];
-                pTy2b[P][ml] = Tbp[P][ml] * phi_y[P][ml];
-                pTz2b[P][ml] = Tbp[P][ml] * phi_z[P][ml];
-            }
-        }
-
-        // x derivatives
-        for (int P = 0; P < npoints; P++) {
-            for (int ml = 0; ml < nlocal; ml++) {
-                Tap[P][ml] = Uap[P][ml] * phi_x[P][ml];
-                Tbp[P][ml] = Ubp[P][ml] * phi_x[P][ml];
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], coll_funcs, pTx2a[0], max_functions, 1.0, pHXX[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], coll_funcs, pTy2a[0], max_functions, 1.0, pHXY[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], coll_funcs, pTz2a[0], max_functions, 1.0, pHXZ[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], coll_funcs, pTx2b[0], max_functions, 1.0, pHXX[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], coll_funcs, pTy2b[0], max_functions, 1.0, pHXY[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], coll_funcs, pTz2b[0], max_functions, 1.0, pHXZ[0], max_functions);
-
-        // y derivatives
-        for (int P = 0; P < npoints; P++) {
-            for (int ml = 0; ml < nlocal; ml++) {
-                Tap[P][ml] = Uap[P][ml] * phi_y[P][ml];
-                Tbp[P][ml] = Ubp[P][ml] * phi_y[P][ml];
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], coll_funcs, pTx2a[0], max_functions, 1.0, pHYX[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], coll_funcs, pTy2a[0], max_functions, 1.0, pHYY[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], coll_funcs, pTz2a[0], max_functions, 1.0, pHYZ[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], coll_funcs, pTx2b[0], max_functions, 1.0, pHYX[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], coll_funcs, pTy2b[0], max_functions, 1.0, pHYY[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], coll_funcs, pTz2b[0], max_functions, 1.0, pHYZ[0], max_functions);
-
-        // z derivatives
-        for (int P = 0; P < npoints; P++) {
-            for (int ml = 0; ml < nlocal; ml++) {
-                Tap[P][ml] = Uap[P][ml] * phi_z[P][ml];
-                Tbp[P][ml] = Ubp[P][ml] * phi_z[P][ml];
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], coll_funcs, pTx2a[0], max_functions, 1.0, pHZX[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], coll_funcs, pTy2a[0], max_functions, 1.0, pHZY[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tap[0], coll_funcs, pTz2a[0], max_functions, 1.0, pHZZ[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], coll_funcs, pTx2b[0], max_functions, 1.0, pHZX[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], coll_funcs, pTy2b[0], max_functions, 1.0, pHZY[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, Tbp[0], coll_funcs, pTz2b[0], max_functions, 1.0, pHZZ[0], max_functions);
-
-        /*
-         *                    m    n  ∂ F
-         *  H_mn <- 2 D_ab ɸ_a  ɸ_b   ---
-         *                            ∂ ρ
-         */
-        // x derivatives
-        for (int P = 0; P < npoints; P++) {
-            std::fill(Uap[P], Uap[P] + nlocal, 0.0);
-            std::fill(Ubp[P], Ubp[P] + nlocal, 0.0);
-            if (std::fabs(rho_a[P]) + std::fabs(rho_b[P]) > v2_rho_cutoff_) {
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_a[P], phi_x[P], 1, Uap[P], 1);
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_b[P], phi_x[P], 1, Ubp[P], 1);
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_x[0], coll_funcs, Uap[0], max_functions, 0.0, pTx2a[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_y[0], coll_funcs, Uap[0], max_functions, 0.0, pTy2a[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_z[0], coll_funcs, Uap[0], max_functions, 0.0, pTz2a[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_x[0], coll_funcs, Ubp[0], max_functions, 0.0, pTx2b[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_y[0], coll_funcs, Ubp[0], max_functions, 0.0, pTy2b[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_z[0], coll_funcs, Ubp[0], max_functions, 0.0, pTz2b[0], max_functions);
-        for (int ml = 0; ml < nlocal; ml++) {
-            for (int nl = 0; nl < nlocal; nl++) {
-                double Da = Dap[ml][nl];
-                double Db = Dbp[ml][nl];
-                pHXX[ml][nl] += pTx2a[ml][nl] * Da + pTx2b[ml][nl] * Db;
-                pHYX[ml][nl] += pTy2a[ml][nl] * Da + pTy2b[ml][nl] * Db;
-                pHZX[ml][nl] += pTz2a[ml][nl] * Da + pTz2b[ml][nl] * Db;
-            }
-        }
-
-        // y derivatives
-        for (int P = 0; P < npoints; P++) {
-            std::fill(Uap[P], Uap[P] + nlocal, 0.0);
-            std::fill(Ubp[P], Ubp[P] + nlocal, 0.0);
-            if (std::fabs(rho_a[P]) + std::fabs(rho_b[P]) > v2_rho_cutoff_) {
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_a[P], phi_y[P], 1, Uap[P], 1);
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_b[P], phi_y[P], 1, Ubp[P], 1);
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_x[0], coll_funcs, Uap[0], max_functions, 0.0, pTx2a[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_y[0], coll_funcs, Uap[0], max_functions, 0.0, pTy2a[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_z[0], coll_funcs, Uap[0], max_functions, 0.0, pTz2a[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_x[0], coll_funcs, Ubp[0], max_functions, 0.0, pTx2b[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_y[0], coll_funcs, Ubp[0], max_functions, 0.0, pTy2b[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_z[0], coll_funcs, Ubp[0], max_functions, 0.0, pTz2b[0], max_functions);
-        for (int ml = 0; ml < nlocal; ml++) {
-            for (int nl = 0; nl < nlocal; nl++) {
-                double Da = Dap[ml][nl];
-                double Db = Dbp[ml][nl];
-                pHXY[ml][nl] += pTx2a[ml][nl] * Da + pTx2b[ml][nl] * Db;
-                pHYY[ml][nl] += pTy2a[ml][nl] * Da + pTy2b[ml][nl] * Db;
-                pHZY[ml][nl] += pTz2a[ml][nl] * Da + pTz2b[ml][nl] * Db;
-            }
-        }
-
-        // z derivatives
-        for (int P = 0; P < npoints; P++) {
-            std::fill(Uap[P], Uap[P] + nlocal, 0.0);
-            std::fill(Ubp[P], Ubp[P] + nlocal, 0.0);
-            if (std::fabs(rho_a[P]) + std::fabs(rho_b[P]) > v2_rho_cutoff_) {
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_a[P], phi_z[P], 1, Uap[P], 1);
-                C_DAXPY(nlocal, 2.0 * w[P] * v_rho_b[P], phi_z[P], 1, Ubp[P], 1);
-            }
-        }
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_x[0], coll_funcs, Uap[0], max_functions, 0.0, pTx2a[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_y[0], coll_funcs, Uap[0], max_functions, 0.0, pTy2a[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_z[0], coll_funcs, Uap[0], max_functions, 0.0, pTz2a[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_x[0], coll_funcs, Ubp[0], max_functions, 0.0, pTx2b[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_y[0], coll_funcs, Ubp[0], max_functions, 0.0, pTy2b[0], max_functions);
-        C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi_z[0], coll_funcs, Ubp[0], max_functions, 0.0, pTz2b[0], max_functions);
-        for (int ml = 0; ml < nlocal; ml++) {
-            for (int nl = 0; nl < nlocal; nl++) {
-                double Da = Dap[ml][nl];
-                double Db = Dbp[ml][nl];
-                pHXZ[ml][nl] += pTx2a[ml][nl] * Da + pTx2b[ml][nl] * Db;
-                pHYZ[ml][nl] += pTy2a[ml][nl] * Da + pTy2b[ml][nl] * Db;
-                pHZZ[ml][nl] += pTz2a[ml][nl] * Da + pTz2b[ml][nl] * Db;
-            }
-        }
-
-        // Accumulate contributions to the full Hessian: N.B. these terms are not symmetric!
-        for (int ml = 0; ml < nlocal; ml++) {
-            int A = primary_->function_to_center(function_map[ml]);
-            for (int nl = 0; nl < nlocal; nl++) {
-                int B = primary_->function_to_center(function_map[nl]);
-                Hp[3 * A + 0][3 * B + 0] += pHXX[ml][nl];
-                Hp[3 * A + 1][3 * B + 0] += pHYX[ml][nl];
-                Hp[3 * A + 2][3 * B + 0] += pHZX[ml][nl];
-                Hp[3 * A + 0][3 * B + 1] += pHXY[ml][nl];
-                Hp[3 * A + 1][3 * B + 1] += pHYY[ml][nl];
-                Hp[3 * A + 2][3 * B + 1] += pHZY[ml][nl];
-                Hp[3 * A + 0][3 * B + 2] += pHXZ[ml][nl];
-                Hp[3 * A + 1][3 * B + 2] += pHYZ[ml][nl];
-                Hp[3 * A + 2][3 * B + 2] += pHZZ[ml][nl];
-            }
-        }
+        BlockAtoms atoms(*primary_, function_map);
+        parallel_timer_on("V_XC Hessian", rank);
+        lda_hessian_block(lda, atoms, phi_xx, scratch[rank], H_local[rank]->pointer());
+        parallel_timer_off("V_XC Hessian", rank);
     }
+    for (const auto& Ht : H_local) H->add(Ht);
 
     if (std::isnan(quad_values_["FUNCTIONAL"])) {
         throw PSIEXCEPTION("V: Integrated DFT functional to get NaN. The functional is not numerically stable. Pick a different one.");
@@ -4479,7 +3884,6 @@ SharedMatrix UV::compute_hessian() {
     functional_->set_deriv(old_func_deriv);
 
     H->hermitivitize();
-//    H->print_out();
 
     return H;
 }

@@ -51,6 +51,17 @@ namespace psi {
 
 namespace dft_integrators {
 
+/// V := phi^T T + T^T phi, where phi and T are (npoints x nlocal)
+inline void symmetric_contraction(size_t nlocal, size_t npoints, double** phi, size_t phi_cols, double** T,
+                                  size_t T_cols, double** V, size_t V_cols) {
+    C_DSYR2K('L', 'T', nlocal, npoints, 1.0, phi[0], phi_cols, T[0], T_cols, 0.0, V[0], V_cols);
+    for (size_t m = 0; m < nlocal; m++) {
+        for (size_t n = 0; n < m; n++) {
+            V[n][m] = V[m][n];
+        }
+    }
+}
+
 inline std::vector<double> rks_quadrature_integrate(std::shared_ptr<BlockOPoints> block,
                                                     std::shared_ptr<SuperFunctional> fworker,
                                                     std::shared_ptr<PointFunctions> pworker) {
@@ -110,14 +121,7 @@ inline void sap_integrator(std::shared_ptr<BlockOPoints> block, const SharedVect
     // parallel_timer_off("LSDA Phi_tmp", rank);
 
     // Collect V terms
-    C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi[0], coll_funcs, Tp[0], max_functions, 0.0, V2p[0],
-            max_functions);
-
-    for (int m = 0; m < nlocal; m++) {
-        for (int n = 0; n <= m; n++) {
-            V2p[m][n] = V2p[n][m] = V2p[m][n] + V2p[n][m];
-        }
-    }
+    symmetric_contraction(nlocal, npoints, phi, coll_funcs, Tp, max_functions, V2p, max_functions);
 }
 
 inline void rks_integrator(std::shared_ptr<BlockOPoints> block, std::shared_ptr<SuperFunctional> fworker,
@@ -176,16 +180,8 @@ inline void rks_integrator(std::shared_ptr<BlockOPoints> block, std::shared_ptr<
         // parallel_timer_off("GGA Phi_tmp", rank);
     }
 
-    // ==> Contract T aginst φ, replacing a point index with  an AO index <==
-    C_DGEMM('T', 'N', nlocal, nlocal, npoints, 1.0, phi[0], coll_funcs, Tp[0], max_functions, 0.0, V2p[0],
-            max_functions);
-
-    // ==> Add the adjoint to complete the LDA and GGA contributions  <==
-    for (int m = 0; m < nlocal; m++) {
-        for (int n = 0; n <= m; n++) {
-            V2p[m][n] = V2p[n][m] = V2p[m][n] + V2p[n][m];
-        }
-    }
+    // ==> Contract T against φ, replacing a point index with an AO index, and add the adjoint <==
+    symmetric_contraction(nlocal, npoints, phi, coll_funcs, Tp, max_functions, V2p, max_functions);
 
     // => Meta contribution <= //
     if (ansatz >= 2) {

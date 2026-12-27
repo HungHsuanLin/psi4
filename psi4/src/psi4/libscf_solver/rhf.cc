@@ -391,32 +391,37 @@ std::vector<SharedMatrix> RHF::onel_Hx(std::vector<SharedMatrix> x_vec) {
         Cvir_so = Ca_subset("SO", "VIR");
     }
 
-    // Compute Fij x_ia - Fab x_ia
+    // The occupied-occupied and virtual-virtual Fock blocks are the same for every vector
+    SharedMatrix Foo_ao, Fvv_ao, Foo_so, Fvv_so;
+    if (needs_ao) {
+        Foo_ao = linalg::triplet(Cocc_ao, F_ao, Cocc_ao, true, false, false);
+        Fvv_ao = linalg::triplet(Cvir_ao, F_ao, Cvir_ao, true, false, false);
+    }
+    if (needs_so) {
+        Foo_so = linalg::triplet(Cocc_so, Fa_, Cocc_so, true, false, false);
+        Fvv_so = linalg::triplet(Cvir_so, Fa_, Cvir_so, true, false, false);
+    }
+
+    // Compute Fij x_ja - x_ib Fba
     std::vector<SharedMatrix> ret;
-    SharedMatrix F, Co, Cv;
+    SharedMatrix Foo, Fvv;
     for (size_t i = 0; i < x_vec.size(); i++) {
         if (c1_input_[i]) {
             if ((x_vec[i]->rowspi()[0] != nalpha_) || (x_vec[i]->colspi()[0] != (nmo_ - nalpha_))) {
                 throw PSIEXCEPTION("SCF::onel_Hx incoming rotation matrices must have shape (occ x vir).");
             }
-            F = F_ao;
-            Co = Cocc_ao;
-            Cv = Cvir_ao;
-
+            Foo = Foo_ao;
+            Fvv = Fvv_ao;
         } else {
             if ((x_vec[i]->rowspi() != Cocc_so->colspi()) || (x_vec[i]->colspi() != Cvir_so->colspi())) {
                 throw PSIEXCEPTION("SCF::onel_Hx incoming rotation matrices must have shape (occ x vir).");
             }
-            F = Fa_;
-            Co = Cocc_so;
-            Cv = Cvir_so;
+            Foo = Foo_so;
+            Fvv = Fvv_so;
         }
 
-        auto tmp1 = linalg::triplet(Co, F, Co, true, false, false);
-        auto result = linalg::doublet(tmp1, x_vec[i], false, false);
-
-        auto tmp2 = linalg::triplet(x_vec[i], Cv, F, false, true, false);
-        result->gemm(false, false, -1.0, tmp2, Cv, 1.0);
+        auto result = linalg::doublet(Foo, x_vec[i], false, false);
+        result->gemm(false, false, -1.0, x_vec[i], Fvv, 1.0);
 
         ret.push_back(result);
     }

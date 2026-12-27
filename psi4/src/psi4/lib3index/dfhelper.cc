@@ -3087,6 +3087,7 @@ void DFHelper::compute_JK(std::vector<SharedMatrix> Cleft, std::vector<SharedMat
     Ktmp_size = std::max(Ktmp_size, nbf_ * nbf_); 
     T1 = std::make_unique<double[]>(Ktmp_size);
     double* T1p = T1.get();
+    const size_t T1_size = Ktmp_size;
 
     // if lr_symmetric, we can be more clever with mem usage. T2 is used for both the
     // second tmp in the K build, as well as the completed, pruned J build.
@@ -3102,6 +3103,7 @@ void DFHelper::compute_JK(std::vector<SharedMatrix> Cleft, std::vector<SharedMat
 
     T2 = std::make_unique<double[]>(Ktmp_size);
     double* T2p = T2.get();
+    const size_t T2_size = Ktmp_size;
 
     double* Mp;
     if (!AO_core_) {
@@ -3136,11 +3138,7 @@ void DFHelper::compute_JK(std::vector<SharedMatrix> Cleft, std::vector<SharedMat
             if (wcombine_ && do_wK_) {
                 compute_J_combined(D, J, M1p, T1p, T2p, C_buffers, bcount, block_size);
             } else {
-                if (lr_symmetric) {
-                    compute_J_symm(D, J, Mp, T1p, T2p, C_buffers, bcount, block_size);
-                } else {
-                    compute_J(D, J, Mp, T1p, T2p, C_buffers, bcount, block_size);
-                }
+                compute_J(D, J, Mp, T1p, T1_size, T2p, T2_size, C_buffers, bcount, block_size);
             }
             timer_off("DFH: compute_J");
         }
@@ -3153,69 +3151,14 @@ void DFHelper::compute_JK(std::vector<SharedMatrix> Cleft, std::vector<SharedMat
 
         bcount += block_size;
     }
-    // outfile->Printf("\n     ==> DFHelper:--End J/K Builds (disk)<==\n\n");
-}
-void DFHelper::compute_J_symm(std::vector<SharedMatrix> D, std::vector<SharedMatrix> J, double* Mp, double* T1p,
-                              double* T2p, std::vector<std::vector<double>>& D_buffers, size_t bcount,
-                              size_t block_size) {
-    for (size_t i = 0; i < J.size(); i++) {
-        // grab orbital spaces
-        double* Dp = D[i]->pointer()[0];
-        double* Jp = J[i]->pointer()[0];
 
-        // initialize Tmp (pQ)
-        fill(T1p, nthreads_ * naux_, 0.0);
-
-#pragma omp parallel for schedule(guided) num_threads(nthreads_)
-        for (size_t k = 0; k < nbf_; k++) {
-            size_t si = small_skips_[k];
-            size_t mi = symm_small_skips_[k];
-            size_t skip = symm_ignored_columns_[k];
-            size_t jump = (AO_core_ ? big_skips_[k] + bcount * si : (big_skips_[k] * block_size) / naux_);
-
-            int rank = 0;
-#ifdef _OPENMP
-            rank = omp_get_thread_num();
-#endif
-
-            for (size_t m = k, sp_count = -1; m < nbf_; m++) {
-                if (schwarz_fun_index_[k * nbf_ + m]) {
-                    sp_count++;
-                    D_buffers[rank][sp_count] = (m == k ? Dp[nbf_ * k + m] : 2 * Dp[nbf_ * k + m]);
-                }
-            }
-
-            // (Qm)(m) -> (Q)
-            C_DGEMV('N', block_size, mi, 1.0, &Mp[jump + skip], si, &D_buffers[rank][0], 1, 1.0, &T1p[rank * naux_], 1);
+    // With lr_symmetric, compute_K fills only the upper triangle
+    if (do_K && lr_symmetric) {
+        for (auto& Kmat : K) {
+            Kmat->copy_upper_to_lower();
         }
-
-        // reduce
-        for (size_t k = 1; k < nthreads_; k++) {
-            for (size_t l = 0; l < naux_; l++) T1p[l] += T1p[k * naux_ + l];
-        }
-
-// complete pruned J
-#pragma omp parallel for schedule(guided) num_threads(nthreads_)
-        for (size_t k = 0; k < nbf_; k++) {
-            size_t si = small_skips_[k];
-            size_t mi = symm_small_skips_[k];
-            size_t skip = symm_ignored_columns_[k];
-            size_t jump = (AO_core_ ? big_skips_[k] + bcount * si : (big_skips_[k] * block_size) / naux_);
-            C_DGEMV('T', block_size, mi, 1.0, &Mp[jump + skip], si, T1p, 1, 0.0, &T2p[k * nbf_], 1);
-        }
-
-        // unpack from sparse to dense
-        for (size_t k = 0; k < nbf_; k++) {
-            for (size_t m = k + 1, count = 0; m < nbf_; m++) {  // assumes diagonal exists to avoid if  FIXME
-                if (schwarz_fun_index_[k * nbf_ + m]) {
-                    count++;
-                    Jp[k * nbf_ + m] += T2p[k * nbf_ + count];
-                    Jp[m * nbf_ + k] += T2p[k * nbf_ + count];
-                }
-            }
-        }
-        for (size_t k = 0; k < nbf_; k++) Jp[k * nbf_ + k] += T2p[k * nbf_];
     }
+    // outfile->Printf("\n     ==> DFHelper:--End J/K Builds (disk)<==\n\n");
 }
 void DFHelper::fill(double* b, size_t count, double value) {
 #pragma omp parallel for simd num_threads(nthreads_) schedule(static)
@@ -3223,57 +3166,83 @@ void DFHelper::fill(double* b, size_t count, double value) {
         b[i] = value;
     }
 }
-void DFHelper::compute_J(const std::vector<SharedMatrix> D, std::vector<SharedMatrix> J, double* Mp, double* T1p, double* T2p,
-                         std::vector<std::vector<double>>& D_buffers, size_t bcount, size_t block_size) {
-    for (size_t i = 0; i < J.size(); i++) {
-        // grab orbital spaces
-        auto Dp = D[i]->pointer()[0];
-        auto Jp = J[i]->pointer()[0];
+void DFHelper::compute_J(const std::vector<SharedMatrix>& D, std::vector<SharedMatrix>& J, double* Mp, double* T1p,
+                         size_t T1_size, double* T2p, size_t T2_size, std::vector<std::vector<double>>& D_buffers,
+                         size_t bcount, size_t block_size) {
+    // (Q|mn) is symmetric in m and n, so only n >= m is contracted, and only D + D^T matters. J is always symmetric.
+    // Several densities are handled at once, as many as fit in the K scratch space, to use DGEMM instead of DGEMV.
+    const size_t nbf2 = nbf_ * nbf_;
+    size_t max_batch = std::min(T1_size / (nthreads_ * block_size), T2_size / nbf2);
+    max_batch = std::min(max_batch, D_buffers[0].size() / nbf_);
+    max_batch = std::max(max_batch, static_cast<size_t>(1));
 
-        // initialize Tmp (pQ)
-        // TODO: Make T1p a std::vector, so we don't need to know the length.
-        fill(T1p, nthreads_ * naux_, 0.0);
+    for (size_t first = 0; first < J.size(); first += max_batch) {
+        const size_t nvec = std::min(max_batch, J.size() - first);
+
+        fill(T1p, nthreads_ * block_size * nvec, 0.0);
 
 #pragma omp parallel for schedule(guided) num_threads(nthreads_)
         for (size_t k = 0; k < nbf_; k++) {
-            size_t sp_size = small_skips_[k];
-            size_t jump = (AO_core_ ? big_skips_[k] + bcount * sp_size : (big_skips_[k] * block_size) / naux_);
+            size_t si = small_skips_[k];
+            size_t mi = symm_small_skips_[k];
+            size_t skip = symm_ignored_columns_[k];
+            size_t jump = (AO_core_ ? big_skips_[k] + bcount * si : (big_skips_[k] * block_size) / naux_);
 
             int rank = 0;
 #ifdef _OPENMP
             rank = omp_get_thread_num();
 #endif
-
-            for (size_t m = 0, sp_count = -1; m < nbf_; m++) {
-                if (schwarz_fun_index_[k * nbf_ + m]) {
-                    sp_count++;
-                    D_buffers[rank][sp_count] = Dp[nbf_ * k + m];
+            double* Dbuf = D_buffers[rank].data();
+            for (size_t v = 0; v < nvec; v++) {
+                const double* Dp = D[first + v]->pointer()[0];
+                for (size_t m = k, sp_count = 0; m < nbf_; m++) {
+                    if (schwarz_fun_index_[k * nbf_ + m]) {
+                        Dbuf[sp_count * nvec + v] =
+                            (m == k ? Dp[nbf_ * k + k] : Dp[nbf_ * k + m] + Dp[nbf_ * m + k]);
+                        sp_count++;
+                    }
                 }
             }
-            // (Qm)(m) -> (Q)
-            C_DGEMV('N', block_size, sp_size, 1.0, &Mp[jump], sp_size, &D_buffers[rank][0], 1, 1.0, &T1p[rank * naux_],
-                    1);
+
+            // (Qm)(mv) -> (Qv)
+            double* Tp = &T1p[rank * block_size * nvec];
+            if (nvec == 1) {
+                C_DGEMV('N', block_size, mi, 1.0, &Mp[jump + skip], si, Dbuf, 1, 1.0, Tp, 1);
+            } else {
+                C_DGEMM('N', 'N', block_size, nvec, mi, 1.0, &Mp[jump + skip], si, Dbuf, nvec, 1.0, Tp, nvec);
+            }
         }
 
         // reduce
         for (size_t k = 1; k < nthreads_; k++) {
-            for (size_t l = 0; l < naux_; l++) T1p[l] += T1p[k * naux_ + l];
+            C_DAXPY(block_size * nvec, 1.0, &T1p[k * block_size * nvec], 1, T1p, 1);
         }
 
-// complete pruned J
+        // complete pruned J, then unpack from sparse to dense. Each k writes to its own row and column.
 #pragma omp parallel for schedule(guided) num_threads(nthreads_)
         for (size_t k = 0; k < nbf_; k++) {
-            size_t sp_size = small_skips_[k];
-            size_t jump = (AO_core_ ? big_skips_[k] + bcount * sp_size : (big_skips_[k] * block_size) / naux_);
-            C_DGEMV('T', block_size, sp_size, 1.0, &Mp[jump], sp_size, T1p, 1, 0.0, &T2p[k * nbf_], 1);
-        }
+            size_t si = small_skips_[k];
+            size_t mi = symm_small_skips_[k];
+            size_t skip = symm_ignored_columns_[k];
+            size_t jump = (AO_core_ ? big_skips_[k] + bcount * si : (big_skips_[k] * block_size) / naux_);
+            double* Jbuf = &T2p[k * nbf_ * nvec];
 
-        // unpack from sparse to dense
-        for (size_t k = 0; k < nbf_; k++) {
-            for (size_t m = 0, count = -1; m < nbf_; m++) {
-                if (schwarz_fun_index_[k * nbf_ + m]) {
-                    count++;
-                    Jp[k * nbf_ + m] += T2p[k * nbf_ + count];
+            // (Qm)(Qv) -> (mv)
+            if (nvec == 1) {
+                C_DGEMV('T', block_size, mi, 1.0, &Mp[jump + skip], si, T1p, 1, 0.0, Jbuf, 1);
+            } else {
+                C_DGEMM('T', 'N', mi, nvec, block_size, 1.0, &Mp[jump + skip], si, T1p, nvec, 0.0, Jbuf, nvec);
+            }
+
+            for (size_t v = 0; v < nvec; v++) {
+                double* Jp = J[first + v]->pointer()[0];
+                for (size_t m = k, sp_count = 0; m < nbf_; m++) {
+                    if (schwarz_fun_index_[k * nbf_ + m]) {
+                        const double val = Jbuf[sp_count * nvec + v];
+                        Jp[k * nbf_ + m] += val;
+                        if (m != k) Jp[m * nbf_ + k] += val;
+                        sp_count++;
+                    }
                 }
             }
         }
@@ -3346,6 +3315,8 @@ void DFHelper::compute_J_combined(std::vector<SharedMatrix> D, std::vector<Share
 void DFHelper::compute_K(std::vector<SharedMatrix> Cleft, std::vector<SharedMatrix> Cright, std::vector<SharedMatrix> K,
                          double* T1p, double* T2p, double* Mp, size_t bcount, size_t block_size,
                          std::vector<std::vector<double>>& C_buffers, bool lr_symmetric) {
+    // The left orbitals are often shared by many K builds, e.g., in response equations. Transform them only once.
+    const Matrix* C_in_T1 = nullptr;
     for (size_t i = 0; i < K.size(); i++) {
         size_t nocc = Cleft[i]->colspi()[0];
         if (!nocc) {
@@ -3357,14 +3328,19 @@ void DFHelper::compute_K(std::vector<SharedMatrix> Cleft, std::vector<SharedMatr
         double* Kp = K[i]->pointer()[0];
 
         // compute first tmp
-        first_transform_pQq(nocc, bcount, block_size, Mp, T1p, Clp, C_buffers);
+        if (Cleft[i].get() != C_in_T1) {
+            first_transform_pQq(nocc, bcount, block_size, Mp, T1p, Clp, C_buffers);
+            C_in_T1 = Cleft[i].get();
+        }
+
+        if (lr_symmetric) {
+            // K is symmetric, only compute one triangle
+            C_DSYRK('U', 'N', nbf_, nocc * block_size, 1.0, T1p, nocc * block_size, 1.0, Kp, nbf_);
+            continue;
+        }
 
         // compute second tmp
-        if (lr_symmetric) {
-            T2p = T1p;
-        } else {
-            first_transform_pQq(nocc, bcount, block_size, Mp, T2p, Crp, C_buffers);
-        }
+        first_transform_pQq(nocc, bcount, block_size, Mp, T2p, Crp, C_buffers);
 
         // compute K
         C_DGEMM('N', 'T', nbf_, nbf_, nocc * block_size, 1.0, T1p, nocc * block_size, T2p, nocc * block_size, 1.0, Kp,

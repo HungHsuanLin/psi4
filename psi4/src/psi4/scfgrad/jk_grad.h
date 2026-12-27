@@ -179,6 +179,12 @@ protected:
 
     void build_Amn_terms();
     void build_Amn_lr_terms();
+    /// First and last auxiliary shells of blocks with at most max_rows functions
+    std::vector<int> auxiliary_blocks(size_t max_rows) const;
+    /// Writes (A|ij) = (A|mn) C_mi C_nj under this label for each spin (if with_orbitals),
+    /// and sets c_A = (A|mn) Dt_mn (if c is given)
+    void transform_Amn(const std::vector<std::shared_ptr<TwoBodyAOInt>>& eri, const std::string& label,
+                       bool with_orbitals, double* c);
     void build_AB_inv_terms();
     void build_UV_terms();
     void build_AB_x_terms();

@@ -139,6 +139,8 @@ FiniteDifferenceComputer.get_psi_results()
 
 import copy
 import logging
+import os
+import uuid
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -1340,9 +1342,40 @@ class FiniteDifferenceComputer(BaseComputer):
         logger.debug(instructions)
         core.print_out(instructions)
 
-        with p4util.hold_options_state():
-            for t in self.task_list.values():
-                t.compute(client=client)
+        guess_file = None
+        if client is None and self.computer is FDComputerEnum.atomic:
+            guess_file = self._share_reference_orbitals()
+
+        try:
+            with p4util.hold_options_state():
+                for t in self.task_list.values():
+                    t.compute(client=client)
+        finally:
+            if guess_file and os.path.isfile(guess_file):
+                os.unlink(guess_file)
+
+    def _share_reference_orbitals(self) -> Optional[str]:
+        """Have the SCF of each displaced geometry start from the converged orbitals of the reference geometry.
+
+        Returns
+        -------
+        str
+            Path of the scratch file for the orbitals, or None if they are not shared. The SCF code falls back on its
+            usual guess if the file is missing or its contents don't fit.
+
+        """
+        ref_kwargs = self.task_list["reference"].keywords["function_kwargs"]
+        if self.task_list["reference"].computed or "write_orbitals" in ref_kwargs:
+            return None
+
+        scratch = core.IOManager.shared_object().get_default_path()
+        guess_file = os.path.join(scratch, f"findif_{uuid.uuid4().hex}.180.npy")
+        for label, task in self.task_list.items():
+            if label == "reference":
+                ref_kwargs["write_orbitals"] = guess_file
+            else:
+                task.keywords["function_kwargs"]["nearby_orbitals_file"] = guess_file
+        return guess_file
 
     def _prepare_results(self, client: Optional["qcportal.client.PortalClient"] = None):
         results_list = {k: v.get_results(client=client).convert_v(2) for k, v in self.task_list.items()}

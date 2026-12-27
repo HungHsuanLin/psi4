@@ -433,6 +433,11 @@ void JK::USO2AO() {
     C_left_ao_.clear();
     C_right_ao_.clear();
     for (size_t N = 0; N < D_.size(); ++N) {
+        // Consecutive matrices are often the same object, e.g., in response equations. Keep that visible to compute_JK.
+        if (N && C_left_[N] == C_left_[N - 1]) {
+            C_left_ao_.push_back(C_left_ao_[N - 1]);
+            continue;
+        }
         std::stringstream s;
         s << "C Left " << N << " (AO)";
         int ncol = C_left_[N]->colspi().sum();
@@ -483,6 +488,7 @@ void JK::USO2AO() {
 
     // Transform C_left. Assumed totally symmetric.
     for (size_t N = 0; N < D_.size(); ++N) {
+        if (N && C_left_ao_[N] == C_left_ao_[N - 1]) continue;
         // Input is already C1
         if (!input_symmetry_cast_map_[N]) {
             C_left_ao_[N]->copy(C_left_[N]);

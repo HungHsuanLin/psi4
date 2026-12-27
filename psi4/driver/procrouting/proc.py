@@ -1713,6 +1713,63 @@ def _set_external_potentials_to_wavefunction(external_potential: Union[List, Dic
     #   `set_potential_variable("C", total_ep)` is needed for the FSAPT procedure.
 
 
+def _orbitals_from_nearby_geometry(filename: str, wfn: core.Wavefunction):
+    """Read converged occupied orbitals that are a good SCF guess for `wfn`, whose geometry differs only slightly.
+
+    Parameters
+    ----------
+    filename
+        File from :meth:`psi4.core.Wavefunction.to_file`.
+    wfn
+        Its molecule may have fewer symmetry elements than the one in `filename`, e.g., a finite difference displacement.
+
+    Returns
+    -------
+    tuple of psi4.core.Matrix or None
+        Alpha and beta occupied orbitals in the SO basis of `wfn`. None if the file is not suitable.
+
+    """
+    if not os.path.isfile(filename):
+        return None
+    old_wfn = core.Wavefunction.from_file(filename)
+
+    old_mol, new_mol = old_wfn.molecule(), wfn.molecule()
+    old_basis, new_basis = old_wfn.basisset(), wfn.basisset()
+    same_system = (old_mol.natom() == new_mol.natom()
+                   and all(old_mol.label(at) == new_mol.label(at) and old_mol.Z(at) == new_mol.Z(at)
+                           for at in range(new_mol.natom()))
+                   and np.max(np.abs(old_mol.geometry().np - new_mol.geometry().np)) < 0.2
+                   and old_basis.name() == new_basis.name() and old_basis.nbf() == new_basis.nbf()
+                   and old_basis.has_puream() == new_basis.has_puream()
+                   and old_wfn.nalpha() == wfn.nalpha() and old_wfn.nbeta() == wfn.nbeta())
+    if not same_system:
+        return None
+
+    aotoso = wfn.aotoso()
+    orbitals = []
+    for C_occ in [old_wfn.Ca_subset("AO", "OCC"), old_wfn.Cb_subset("AO", "OCC")]:
+        # Each orbital should belong to a single irrep, also in a subgroup of the original point group
+        blocks, weights = [], []
+        for h in range(wfn.nirrep()):
+            U = np.asarray(aotoso.nph[h])
+            block = np.linalg.solve(U.T @ U, U.T @ C_occ.np) if U.size else np.zeros((U.shape[1], C_occ.shape[1]))
+            blocks.append(block)
+            weights.append(np.sum(block**2, axis=0))
+        weights = np.array(weights)
+        irreps = np.argmax(weights, axis=0)
+        if np.any(np.max(weights, axis=0) < (1 - 1.e-6) * np.sum(weights, axis=0)):
+            return None
+
+        noccpi = core.Dimension([int(np.sum(irreps == h)) for h in range(wfn.nirrep())])
+        C_so = core.Matrix("Occupied orbitals from nearby geometry", wfn.nsopi(), noccpi)
+        for h in range(wfn.nirrep()):
+            if C_so.nph[h].size:
+                C_so.nph[h][:] = blocks[h][:, irreps == h]
+        orbitals.append(C_so)
+
+    return tuple(orbitals)
+
+
 def scf_helper(name, post_scf=True, **kwargs):
     """Function serving as helper to SCF, choosing whether to cast
     up or just run SCF with a standard guess. This preserves
@@ -1753,6 +1810,7 @@ def scf_helper(name, post_scf=True, **kwargs):
     scf_molecule = kwargs.get('molecule', core.get_active_molecule())
     read_orbitals = core.get_option('SCF', 'GUESS') == "READ"
     do_timer = kwargs.pop("do_timer", True)
+    nearby_orbitals_file = kwargs.pop("nearby_orbitals_file", None)
     ref_wfn = kwargs.pop('ref_wfn', None)
     if ref_wfn is not None:
         raise ValidationError("Cannot seed an SCF calculation with a reference wavefunction ('ref_wfn' kwarg).")
@@ -1881,6 +1939,11 @@ def scf_helper(name, post_scf=True, **kwargs):
     if (core.get_option('SCF', 'STABILITY_ANALYSIS') == 'FOLLOW') and (core.get_option('SCF', 'REFERENCE') != 'UHF'):
         raise ValidationError(f"""Stability analysis root following is only available for unrestricted Hartree--Fock, not present {core.get_option('SCF', 'REFERENCE')}""")
 
+    # Only use the orbitals from a nearby geometry if the user has no wishes for the guess or the occupation
+    if (cast or core.get_option('SCF', 'GUESS') != "AUTO"
+            or any(core.has_option_changed('SCF', opt) for opt in ['DOCC', 'SOCC', 'GUESS_MIX'])):
+        nearby_orbitals_file = None
+
     # If GUESS is auto guess what it should be
     if core.get_option('SCF', 'GUESS') == "AUTO":
         if (scf_molecule.natom() > 1):
@@ -1937,12 +2000,23 @@ def scf_helper(name, post_scf=True, **kwargs):
         core.print_out("\n         ---------------------------------------------------------\n")
         core.print_out("         " + banner.center(58))
 
+    nearby_orbitals = None
+    if nearby_orbitals_file is not None:
+        nearby_orbitals = _orbitals_from_nearby_geometry(nearby_orbitals_file, base_wfn)
+        if nearby_orbitals is not None:
+            core.print_out("\n  Starting from the orbitals of the reference geometry.\n")
+            core.set_local_option('SCF', 'GUESS', 'READ')
+
     scf_wfn = scf_wavefunction_factory(name, base_wfn, core.get_option('SCF', 'REFERENCE'), **kwargs)
 
     # The wfn from_file routine adds the npy suffix if needed, but we add it here so that
     # we can use os.path.isfile to query whether the file exists before attempting to read
     read_filename = scf_wfn.get_scratch_filename(180) + '.npy'
-    if ((core.get_option('SCF', 'GUESS') == 'READ') and os.path.isfile(read_filename)):
+    if nearby_orbitals is not None:
+        scf_wfn.guess_Ca(nearby_orbitals[0])
+        scf_wfn.guess_Cb(nearby_orbitals[1])
+
+    elif ((core.get_option('SCF', 'GUESS') == 'READ') and os.path.isfile(read_filename)):
         old_wfn = core.Wavefunction.from_file(read_filename)
 
         Ca_occ = old_wfn.Ca_subset("SO", "OCC")

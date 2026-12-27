@@ -573,13 +573,12 @@ class PSI_API DFHelper {
     // Compute the J matrices (mn|rs) D_rs and store them into J, for an array of D.
     // @param D: vector of densities to be contracted against AO basis integrals.
     // @param J: vector of Coulomb integrals, one for each density
-    // @param M1p : Intermediate populated now for wK later.
-    // @param T1p : Temporary matrix
-    // @param T2p : Temporary matrix
-    void compute_J(const std::vector<SharedMatrix> D, std::vector<SharedMatrix> J, double* Mp, double* T1p, double* T2p,
-                   std::vector<std::vector<double>>& D_buffers, size_t bcount, size_t block_size);
-    void compute_J_symm(std::vector<SharedMatrix> D, std::vector<SharedMatrix> J, double* Mp, double* T1p, double* T2p,
-                        std::vector<std::vector<double>>& D_buffers, size_t bcount, size_t block_size);
+    // @param Mp : AO basis integrals
+    // @param T1p, T2p : Scratch space of length T1_size (at least nthreads * naux) and T2_size (at least nbf^2).
+    //                   The larger they are, the more densities are contracted together.
+    void compute_J(const std::vector<SharedMatrix>& D, std::vector<SharedMatrix>& J, double* Mp, double* T1p,
+                   size_t T1_size, double* T2p, size_t T2_size, std::vector<std::vector<double>>& D_buffers,
+                   size_t bcount, size_t block_size);
     void compute_J_combined(std::vector<SharedMatrix> D, std::vector<SharedMatrix> J, double* Mp, double* T1p, double* T2p, std::vector<std::vector<double>>& D_buffers, size_t bcount, size_t block_size);
     void compute_K(std::vector<SharedMatrix> Cleft, std::vector<SharedMatrix> Cright, std::vector<SharedMatrix> K,
                    double* Tp, double* Jtmp, double* Mp, size_t bcount, size_t block_size,
